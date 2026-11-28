@@ -46,6 +46,7 @@ mod sched;
 const DEFAULT_MAX: u64 = 10;
 const MAX_LEARNINGS: usize = 50;
 const GATE_TIMEOUT_SECS: u64 = 180;
+const GATE_WAIT_SECS: u64 = 12;
 const GATE_OUT_TAIL: usize = 3000;
 const REVIEW_TIMEOUT_SECS: u64 = 600;
 /// Under the host's ~330s outer ask TTL.
@@ -547,9 +548,13 @@ fn gate_poll(sid: &str, st: &mut Value) -> GatePoll {
         return GatePoll::TimedOut(elapsed);
     }
     if !pid_alive(pid) {
+        let code = std::fs::read_to_string(&code_p)
+            .ok()
+            .and_then(|c| c.trim().parse().ok())
+            .unwrap_or(-1);
         gate_clear(st);
         let _ = write_state(sid, st);
-        return GatePoll::Finished(-1);
+        return GatePoll::Finished(code);
     }
     GatePoll::Running(elapsed)
 }
@@ -918,6 +923,55 @@ enum DoneCheck {
     Complete(String),
 }
 
+/// Wait briefly for a freshly armed gate so a fast check settles inside the
+/// same `loop_done` call instead of costing a whole extra model turn.
+fn gate_wait(sid: &str, st: &mut Value) -> GatePoll {
+    let start = std::time::Instant::now();
+    loop {
+        match gate_poll(sid, st) {
+            GatePoll::Running(_) if start.elapsed().as_secs() < GATE_WAIT_SECS => {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Explain a failed gate, and flag a repeat: the same output twice in a row
+/// means the loop is stuck, not converging, so the agent must change course.
+fn gate_failure(sid: &str, st: &mut Value, gate: &str, code: i64) -> String {
+    use std::hash::{Hash, Hasher};
+    let tail = gate_tail(sid);
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    code.hash(&mut h);
+    tail.hash(&mut h);
+    let sig = h.finish().to_string();
+    let same = st.get("gate_sig").and_then(Value::as_str) == Some(sig.as_str());
+    let repeats = if same {
+        st.get("gate_repeats").and_then(Value::as_u64).unwrap_or(1) + 1
+    } else {
+        1
+    };
+    st["gate_sig"] = json!(sig);
+    st["gate_repeats"] = json!(repeats);
+    let _ = write_state(sid, st);
+    let mut msg = if code == 126 || code == 127 {
+        format!(
+            "gate `{gate}` could not run (exit {code}, command not found or not executable) — the gate itself is broken, not your work. Tell the user rather than retrying. \"done\" rejected. Output tail:\n{tail}"
+        )
+    } else {
+        format!(
+            "gate `{gate}` exited {code} — \"done\" rejected, loop continues. Output tail:\n{tail}"
+        )
+    };
+    if repeats >= 2 {
+        msg.push_str(&format!(
+            "\nSTALLED: the gate has failed with identical output {repeats} times in a row. Repeating the same approach won't change it — read the output above, form a different hypothesis, or call loop_done with status \"failed\" and say what blocks you."
+        ));
+    }
+    msg
+}
+
 fn resolve_done(sid: &str, cwd: &str, basis: &str, link: Option<&HostLink>) -> DoneCheck {
     let Some(mut st) = read_state(sid) else {
         return DoneCheck::Rejected("couldn't read loop state".into());
@@ -944,9 +998,18 @@ fn resolve_done(sid: &str, cwd: &str, basis: &str, link: Option<&HostLink>) -> D
     };
     let verdict = match gate_poll(sid, &mut st) {
         GatePoll::Absent => match gate_arm(sid, &mut st, &gate, cwd) {
-            Ok(()) => DoneCheck::Verifying(format!(
-                "verifying — gate `{gate}` running in background; it resolves on the next iteration or your next loop_done call"
-            )),
+            Ok(()) => match gate_wait(sid, &mut st) {
+                GatePoll::Finished(0) => {
+                    set_status(sid, "done", &format!("{basis}; gate `{gate}` green"));
+                    DoneCheck::Complete(format!("loop complete: {basis}, gate green"))
+                }
+                GatePoll::Finished(code) => {
+                    DoneCheck::Rejected(gate_failure(sid, &mut st, &gate, code))
+                }
+                _ => DoneCheck::Verifying(format!(
+                    "verifying — gate `{gate}` running in background; it resolves on the next iteration or your next loop_done call"
+                )),
+            },
             Err(e) => DoneCheck::Rejected(format!("{e} — \"done\" rejected, loop continues")),
         },
         GatePoll::Running(secs) => DoneCheck::Verifying(format!(
@@ -964,10 +1027,7 @@ fn resolve_done(sid: &str, cwd: &str, basis: &str, link: Option<&HostLink>) -> D
             "gate `{gate}` died without recording an exit code — \"done\" rejected, loop continues. Output tail:\n{}",
             gate_tail(sid)
         )),
-        GatePoll::Finished(code) => DoneCheck::Rejected(format!(
-            "gate `{gate}` exited {code} — \"done\" rejected, loop continues. Output tail:\n{}",
-            gate_tail(sid)
-        )),
+        GatePoll::Finished(code) => DoneCheck::Rejected(gate_failure(sid, &mut st, &gate, code)),
     };
     if matches!(verdict, DoneCheck::Rejected(_)) {
         unpass_review(&mut st);
@@ -1387,6 +1447,18 @@ fn help_text() -> String {
 
 /// `/loop <goal> [--review] [--gate "<cmd>"]` — everything that isn't a
 /// bare subcommand lands here, flags split out of the goal text.
+/// The host splits slash-command arguments on whitespace without honoring
+/// quotes, so `--gate "a && b"` arrives with the quote characters attached.
+fn unquote(s: &str) -> String {
+    let t = s.trim();
+    for q in ['"', '\''] {
+        if t.len() >= 2 && t.starts_with(q) && t.ends_with(q) && !t[1..t.len() - 1].contains(q) {
+            return t[1..t.len() - 1].trim().to_string();
+        }
+    }
+    t.to_string()
+}
+
 fn goal_run(argv: &[&str], sid: &str, params: &Value) -> Value {
     let _ = params;
     let words: Vec<&str> = argv.to_vec();
@@ -1399,7 +1471,7 @@ fn goal_run(argv: &[&str], sid: &str, params: &Value) -> Value {
             g if g.is_empty() => {
                 return json!({ "text": "usage: /loop goal <goal> [--review] [--gate \"<verify command>\"]" });
             }
-            g => Some(g),
+            g => Some(unquote(&g)),
         }
     } else {
         None
@@ -1527,10 +1599,14 @@ fn iterate(sid: &str, cwd: &str, link: Option<&HostLink>, from_bs: bool) -> Opti
                 } else {
                     format!("exit {code}")
                 };
-                gate_note = Some(format!(
-                    "Gate FAILED ({why}) — \"done\" was rejected, keep working. Output tail:\n{}",
-                    gate_tail(sid)
-                ));
+                let gate_cmd = st.get("gate").and_then(Value::as_str).map(str::to_string);
+                gate_note = Some(match gate_cmd {
+                    Some(g) => format!(
+                        "Gate FAILED ({why}) — keep working. {}",
+                        gate_failure(sid, &mut st, &g, code)
+                    ),
+                    None => format!("Gate FAILED ({why}) — \"done\" was rejected, keep working."),
+                });
             }
             GatePoll::TimedOut(secs) => {
                 unpass_review(&mut st);

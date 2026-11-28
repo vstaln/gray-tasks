@@ -464,13 +464,14 @@ pub(crate) fn fire(sid: &str, epoch: u64) {
         .lines()
         .next()
         .unwrap_or("")
-        .chars()
-        .take(80)
-        .collect();
+        .to_string();
     let max = st.get("max").and_then(Value::as_u64).unwrap_or(SCHED_MAX);
     let Some(file) = queue_wake(
         sid,
-        &format!("/loop tick {iter} of {max} — {label}"),
+        &format!(
+            "/loop tick {iter} of {max} — {}",
+            super::one_line(&label, 80)
+        ),
         &prompt,
         loop_card(
             Some((iter, max)),
