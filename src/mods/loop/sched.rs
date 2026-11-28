@@ -472,6 +472,14 @@ pub(crate) fn fire(sid: &str, epoch: u64) {
         sid,
         &format!("/loop tick {iter} of {max} — {label}"),
         &prompt,
+        loop_card(
+            Some((iter, max)),
+            &match st.get("interval").and_then(Value::as_u64) {
+                Some(i) => format!("every {}", fmt_dur(i)),
+                None => "self-paced".into(),
+            },
+            vec![card_row(None, &super::one_line(&label, 120), false)],
+        ),
     ) else {
         return;
     };
@@ -562,6 +570,57 @@ pub(crate) fn status_line(st: &Value) -> String {
             .next()
             .unwrap_or(""),
         st.get("notes").and_then(Value::as_str).unwrap_or(""),
+    )
+}
+
+pub(crate) fn status_card(st: &Value) -> Value {
+    let status = st.get("status").and_then(Value::as_str).unwrap_or("?");
+    let pace = match st.get("interval").and_then(Value::as_u64) {
+        Some(i) => format!("every {}", fmt_dur(i)),
+        None => "self-paced".into(),
+    };
+    let first = |k: &str| {
+        st.get(k)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string()
+    };
+    let mut rows = vec![card_row(
+        None,
+        &super::one_line(&first("prompt"), 160),
+        false,
+    )];
+    match (status, st.get("next_due").and_then(Value::as_u64)) {
+        ("running", Some(d)) => {
+            let why = st
+                .get("next_reason")
+                .and_then(Value::as_str)
+                .filter(|r| !r.is_empty())
+                .map(|r| format!(" ({r})"))
+                .unwrap_or_default();
+            rows.push(card_row(
+                Some("next"),
+                &format!("in {}{why}", fmt_dur(d.saturating_sub(now_secs()))),
+                false,
+            ));
+        }
+        ("running", None) => rows.push(card_row(Some("next"), "tick in progress", false)),
+        _ => {}
+    }
+    let notes = first("notes");
+    if !notes.is_empty() {
+        rows.push(card_row(None, &notes, true));
+    }
+    loop_card(
+        Some((
+            st.get("iter").and_then(Value::as_u64).unwrap_or(0),
+            st.get("max").and_then(Value::as_u64).unwrap_or(SCHED_MAX),
+        )),
+        &format!("{status} \u{b7} {pace}"),
+        rows,
     )
 }
 

@@ -193,7 +193,49 @@ fn inbox_dir(sid: &str) -> PathBuf {
     gray_home().join("cron").join("inbox").join(sid)
 }
 
-fn queue_wake(sid: &str, card: &str, prompt: &str) -> Option<String> {
+pub(crate) fn card_row(mark: Option<&str>, text: &str, dim: bool) -> Value {
+    let mut row = json!({ "text": text });
+    if let Some(m) = mark {
+        row["mark"] = json!(m);
+    }
+    if dim {
+        row["dim"] = json!(true);
+    }
+    row
+}
+
+pub(crate) fn loop_card(meter: Option<(u64, u64)>, status: &str, rows: Vec<Value>) -> Value {
+    let mut card = json!({ "title": "Loop", "rows": rows });
+    if let Some((done, total)) = meter.filter(|(_, t)| *t > 0) {
+        card["meter"] = json!([done, total]);
+    }
+    if !status.is_empty() {
+        card["status"] = json!(status);
+    }
+    card
+}
+
+pub(crate) fn text_card(text: impl Into<String>, card: Value) -> Value {
+    json!({ "text": text.into(), "card": card })
+}
+
+fn receipt(text: &str) -> Value {
+    let shown = text
+        .strip_prefix("loop ")
+        .map(|t| {
+            let mut c = t.chars();
+            c.next()
+                .map(|f| f.to_uppercase().collect::<String>() + c.as_str())
+                .unwrap_or_default()
+        })
+        .unwrap_or_else(|| text.to_string());
+    text_card(
+        text,
+        loop_card(None, "", vec![card_row(None, &shown, false)]),
+    )
+}
+
+fn queue_wake(sid: &str, card: &str, prompt: &str, spec: Value) -> Option<String> {
     if sid.is_empty() {
         return None;
     }
@@ -207,7 +249,7 @@ fn queue_wake(sid: &str, card: &str, prompt: &str) -> Option<String> {
         .unwrap_or(0);
     let name = format!("loop-{nonce}-{}.json", std::process::id());
     let tmp = dir.join(format!(".{name}.tmp"));
-    let body = json!({ "card": card, "prompt": prompt });
+    let body = json!({ "card": card, "prompt": prompt, "spec": spec });
     if std::fs::write(&tmp, body.to_string()).is_ok()
         && std::fs::rename(&tmp, dir.join(&name)).is_ok()
     {
@@ -288,6 +330,52 @@ fn render_tasks(ts: &[Value]) -> String {
         lines.push(format!("  … {} more", ts.len() - 15));
     }
     lines.join("\n")
+}
+
+fn one_line(text: &str, max: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= max {
+        return flat;
+    }
+    let cut: String = flat.chars().take(max.saturating_sub(1)).collect();
+    format!("{}\u{2026}", cut.trim_end())
+}
+
+fn task_rows(ts: &[Value]) -> Vec<Value> {
+    let next = ts.iter().position(|t| t["passes"].as_bool() != Some(true));
+    let mut rows: Vec<Value> = ts
+        .iter()
+        .enumerate()
+        .take(15)
+        .map(|(i, t)| {
+            let mark = if t["passes"].as_bool() == Some(true) {
+                "\u{2713}"
+            } else if Some(i) == next {
+                "\u{25b8}"
+            } else {
+                "\u{25cb}"
+            };
+            card_row(
+                Some(&format!("{mark} {:>2}", i + 1)),
+                t["text"].as_str().unwrap_or("?"),
+                false,
+            )
+        })
+        .collect();
+    if ts.len() > 15 {
+        rows.push(card_row(
+            None,
+            &format!("\u{2026} {} more", ts.len() - 15),
+            true,
+        ));
+    }
+    rows
+}
+
+fn done_count(ts: &[Value]) -> u64 {
+    ts.iter()
+        .filter(|t| t["passes"].as_bool() == Some(true))
+        .count() as u64
 }
 
 // ── gate ──────────────────────────────────────────────────────
@@ -1083,13 +1171,15 @@ fn run_command(argv: &[&str], params: &Value) -> Value {
                 let ok = write_state(&sid, &st).is_ok();
                 purge_wakes(&sid);
                 if ok {
-                    return json!({ "text": "loop stopped" });
+                    return receipt("loop stopped");
                 }
             }
             json!({ "text": "no active loop for this session" })
         }
         Some("status") => match read_state(&sid) {
-            Some(st) if sched::is_sched(&st) => json!({ "text": sched::status_line(&st) }),
+            Some(st) if sched::is_sched(&st) => {
+                text_card(sched::status_line(&st), sched::status_card(&st))
+            }
             Some(st) => {
                 let ts = tasks(&st);
                 let task_line = if ts.is_empty() {
@@ -1130,23 +1220,68 @@ fn run_command(argv: &[&str], params: &Value) -> Value {
                         ))
                     })
                     .unwrap_or_default();
-                json!({ "text": format!(
-                    "loop {} — iter {}/{} — goal: {}{}{}{}{}\nnotes: {}",
-                    st.get("status").and_then(Value::as_str).unwrap_or("?"),
-                    st.get("iter").and_then(Value::as_u64).unwrap_or(0),
-                    st.get("max").and_then(Value::as_u64).unwrap_or(DEFAULT_MAX),
-                    st.get("goal").and_then(Value::as_str).unwrap_or("?"),
-                    task_line,
-                    gate_line,
-                    review_line,
-                    run_line,
-                    st.get("notes").and_then(Value::as_str).unwrap_or(""),
-                ) })
+                let status = st.get("status").and_then(Value::as_str).unwrap_or("?");
+                let iter = st.get("iter").and_then(Value::as_u64).unwrap_or(0);
+                let max = st.get("max").and_then(Value::as_u64).unwrap_or(DEFAULT_MAX);
+                let mut rows = vec![card_row(
+                    None,
+                    &one_line(st.get("goal").and_then(Value::as_str).unwrap_or("?"), 160),
+                    false,
+                )];
+                if !ts.is_empty() {
+                    rows.push(card_row(
+                        Some("tasks"),
+                        &format!("{}/{} done", done_count(&ts), ts.len()),
+                        false,
+                    ));
+                }
+                if let Some(g) = st.get("gate").and_then(Value::as_str) {
+                    rows.push(card_row(Some("gate"), g, false));
+                }
+                for line in [&review_line, &run_line] {
+                    if let Some((k, v)) = line.trim().split_once(": ") {
+                        rows.push(card_row(Some(k), v, false));
+                    }
+                }
+                let notes = st.get("notes").and_then(Value::as_str).unwrap_or("");
+                if !notes.is_empty() {
+                    rows.push(card_row(None, notes, true));
+                }
+                text_card(
+                    format!(
+                        "loop {status} — iter {iter}/{max} — goal: {}{}{}{}{}\nnotes: {notes}",
+                        st.get("goal").and_then(Value::as_str).unwrap_or("?"),
+                        task_line,
+                        gate_line,
+                        review_line,
+                        run_line,
+                    ),
+                    loop_card(Some((iter, max)), status, rows),
+                )
             }
             None => json!({ "text": "no loop state for this session" }),
         },
         Some("tasks") => match read_state(&sid) {
-            Some(st) => json!({ "text": format!("loop tasks — {}", render_tasks(&tasks(&st))) }),
+            Some(st) => {
+                let ts = tasks(&st);
+                let rows = if ts.is_empty() {
+                    vec![card_row(
+                        None,
+                        "No tasks yet. The agent adds them with loop_task.",
+                        true,
+                    )]
+                } else {
+                    task_rows(&ts)
+                };
+                text_card(
+                    format!("loop tasks — {}", render_tasks(&ts)),
+                    json!({
+                        "title": "Tasks",
+                        "meter": [done_count(&ts), ts.len() as u64],
+                        "rows": rows,
+                    }),
+                )
+            }
             None => json!({ "text": "no loop state for this session" }),
         },
         Some("steer") => {
@@ -1160,7 +1295,7 @@ fn run_command(argv: &[&str], params: &Value) -> Value {
                     q.push(json!(msg));
                     st["steer"] = json!(q);
                     if write_state(&sid, &st).is_ok() {
-                        json!({ "text": "steering queued for the next tick" })
+                        receipt("steering queued for the next tick")
                     } else {
                         json!({ "text": "loop: couldn't write state" })
                     }
@@ -1180,7 +1315,7 @@ fn run_command(argv: &[&str], params: &Value) -> Value {
                 Some(mut st) => {
                     st["max"] = json!(n);
                     if write_state(&sid, &st).is_ok() {
-                        json!({ "text": format!("loop max → {n}") })
+                        receipt(&format!("loop max → {n}"))
                     } else {
                         json!({ "text": "loop: couldn't write state" })
                     }
@@ -1190,7 +1325,7 @@ fn run_command(argv: &[&str], params: &Value) -> Value {
         }
         Some("list") => {
             let root = gray_home().join("loop");
-            let mut lines = vec![];
+            let mut found: Vec<(String, Value)> = vec![];
             if let Ok(rd) = std::fs::read_dir(&root) {
                 for ent in rd.flatten() {
                     let Ok(text) = std::fs::read_to_string(ent.path().join("state.json")) else {
@@ -1200,28 +1335,39 @@ fn run_command(argv: &[&str], params: &Value) -> Value {
                         continue;
                     };
                     let sess = ent.file_name().to_string_lossy().to_string();
-                    lines.push(format!(
-                        "{} — {} — iter {}/{} — {}",
-                        &sess[..sess.len().min(8)],
-                        st.get("status").and_then(Value::as_str).unwrap_or("?"),
-                        st.get("iter").and_then(Value::as_u64).unwrap_or(0),
-                        st.get("max").and_then(Value::as_u64).unwrap_or(DEFAULT_MAX),
-                        st.get("goal")
-                            .or_else(|| st.get("prompt"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("?")
-                            .lines()
-                            .next()
-                            .unwrap_or("?"),
-                    ));
+                    found.push((sess[..sess.len().min(8)].to_string(), st));
                 }
             }
-            lines.sort();
-            if lines.is_empty() {
-                json!({ "text": "no loops found" })
-            } else {
-                json!({ "text": format!("loops ({}):\n{}", lines.len(), lines.join("\n")) })
+            found.sort_by(|a, b| a.0.cmp(&b.0));
+            if found.is_empty() {
+                return json!({ "text": "no loops found" });
             }
+            let mut lines = vec![];
+            let mut rows = vec![];
+            for (sess, st) in &found {
+                let status = st.get("status").and_then(Value::as_str).unwrap_or("?");
+                let iter = st.get("iter").and_then(Value::as_u64).unwrap_or(0);
+                let max = st.get("max").and_then(Value::as_u64).unwrap_or(DEFAULT_MAX);
+                let goal = st
+                    .get("goal")
+                    .or_else(|| st.get("prompt"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("?")
+                    .lines()
+                    .next()
+                    .unwrap_or("?");
+                lines.push(format!("{sess} — {status} — iter {iter}/{max} — {goal}"));
+                rows.push(card_row(
+                    Some(&format!("{iter}/{max}")),
+                    &one_line(goal, 160),
+                    false,
+                ));
+                rows.push(card_row(Some(""), &format!("{sess} \u{b7} {status}"), true));
+            }
+            text_card(
+                format!("loops ({}):\n{}", lines.len(), lines.join("\n")),
+                json!({ "title": "Loops", "status": found.len().to_string(), "rows": rows }),
+            )
         }
         _ => json!({ "text": help_text() }),
     }
@@ -1515,6 +1661,11 @@ fn iterate(sid: &str, cwd: &str, link: Option<&HostLink>, from_bs: bool) -> Opti
         &format!(
             "{}\n\n(This is a scheduled /loop nudge — if the loop has ended, reply briefly and take no further action.)",
             wake_parts.join("\n")
+        ),
+        loop_card(
+            Some((next_label as u64, max)),
+            "",
+            vec![card_row(None, &one_line(&goal, 120), false)],
         ),
     );
     Some(text)

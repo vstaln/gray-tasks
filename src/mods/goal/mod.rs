@@ -615,7 +615,10 @@ fn progress_key(goal: &Goal) -> String {
     format!("{done}/{total}")
 }
 
-pub fn continuation(store: &Store, params: &serde_json::Value) -> Option<(String, String)> {
+pub fn continuation(
+    store: &Store,
+    params: &serde_json::Value,
+) -> Option<(String, String, serde_json::Value)> {
     let sid = params["session"]["id"]
         .as_str()
         .or_else(|| params["session_id"].as_str())
@@ -671,10 +674,29 @@ pub fn continuation(store: &Store, params: &serde_json::Value) -> Option<(String
         limit = STALL_LIMIT,
     );
     let card = format!("goal \u{b7} {} \u{b7} {done}/{total}", goal.title);
-    Some((card, prompt))
+    let spec = continuation_spec(&goal);
+    Some((card, prompt, spec))
 }
 
-pub fn queue_continuation(home: &Path, sid: &str, card: &str, prompt: &str) -> bool {
+pub fn continuation_spec(goal: &Goal) -> serde_json::Value {
+    let (done, total) = goal.progress();
+    let mut spec = serde_json::json!({
+        "title": "Goal",
+        "rows": [{ "text": goal.title }],
+    });
+    if total > 0 {
+        spec["meter"] = serde_json::json!([done, total]);
+    }
+    spec
+}
+
+pub fn queue_continuation(
+    home: &Path,
+    sid: &str,
+    card: &str,
+    prompt: &str,
+    spec: serde_json::Value,
+) -> bool {
     if sid.is_empty() || sid.contains(['/', '\\']) || sid.contains("..") {
         return false;
     }
@@ -697,7 +719,7 @@ pub fn queue_continuation(home: &Path, sid: &str, card: &str, prompt: &str) -> b
         .unwrap_or(0);
     let name = format!("goal-{nonce}-{}.json", std::process::id());
     let tmp = dir.join(format!(".{name}.tmp"));
-    let body = serde_json::json!({ "card": card, "prompt": prompt });
+    let body = serde_json::json!({ "card": card, "prompt": prompt, "spec": spec });
     if std::fs::write(&tmp, body.to_string()).is_ok()
         && std::fs::rename(&tmp, dir.join(&name)).is_ok()
     {
