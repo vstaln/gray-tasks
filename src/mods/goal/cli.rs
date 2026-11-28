@@ -218,7 +218,7 @@ fn status_reply(store: &Store) -> Reply {
     };
     let mut rows = vec![row(headline(&g))];
     if let Some((n, item)) = g.next_open() {
-        rows.push(mark_row("next", format!("#{n} {}", item_text(&item))));
+        rows.push(mark_row("next", format!("#{n} {}", item_text(item))));
     }
     rows.push(dim_row(
         "/goal show \u{b7} check <n> \u{b7} done \u{b7} drop \u{b7} audit \u{b7} list",
@@ -248,7 +248,7 @@ fn list_reply(store: &Store, all: bool) -> Reply {
         rows.push(dim_row("No live goals. /goal <description> starts one."));
     }
     if hidden > 0 {
-        rows.push(dim_row(&format!(
+        rows.push(dim_row(format!(
             "{hidden} finished or dropped \u{b7} /goal list all"
         )));
     }

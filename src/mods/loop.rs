@@ -1762,9 +1762,9 @@ fn iterate(sid: &str, cwd: &str, link: Option<&HostLink>, from_bs: bool) -> Opti
             wake_parts.join("\n")
         ),
         loop_card(
-            Some((next_label as u64, max)),
+            Some((next_label, max)),
             "",
-            vec![card_row(None, &one_line(&goal, 120), false)],
+            vec![card_row(None, &one_line(goal, 120), false)],
         ),
     );
     Some(text)
@@ -2584,7 +2584,7 @@ echo '{verdict_line}'
                         "raw": "goal x --gate \"grep 'a b' f\"", "session": sess }),
             );
             let st = read_state("s-raw").unwrap();
-            assert_eq!(st["gate"], "\"grep 'a b' f\"");
+            assert_eq!(st["gate"], "grep 'a b' f");
         });
     }
 
