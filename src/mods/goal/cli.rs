@@ -57,14 +57,13 @@ pub fn args_for(argv: Vec<String>) -> Result<GoalArgs, clap::Error> {
 pub enum GoalCommand {
     /// Create a goal and hand the session a planning prompt
     New { desc: Vec<String> },
-    /// List every goal
-    List,
+    /// List live goals; `list all` includes finished and dropped ones
+    List { scope: Option<String> },
     /// Show one goal doc (default: the active goal)
     Show { id: Option<String> },
-    /// `done` — mark the goal done; `done <n>` — check item n;
-    /// `done <id>` — mark that goal done
+    /// Mark the goal done (`done <id>` for another goal)
     Done { arg: Option<String> },
-    /// Check item n explicitly (alias of `done <n>`)
+    /// Check off item n
     Check { n: usize, id: Option<String> },
     /// Drop a goal (kept on disk, status=dropped)
     Drop { id: Option<String> },
@@ -88,6 +87,7 @@ pub enum GoalCommand {
 pub struct Reply {
     pub text: String,
     pub prompt: Option<String>,
+    pub card: Option<serde_json::Value>,
 }
 
 impl Reply {
@@ -95,14 +95,25 @@ impl Reply {
         Reply {
             text: s.into(),
             prompt: None,
+            card: None,
+        }
+    }
+    fn card(text: impl Into<String>, card: serde_json::Value) -> Reply {
+        Reply {
+            text: text.into(),
+            prompt: None,
+            card: Some(card),
         }
     }
     pub fn to_wire(&self) -> serde_json::Value {
+        let mut v = serde_json::json!({ "text": self.text });
         if let Some(p) = &self.prompt {
-            serde_json::json!({ "prompt": p, "text": self.text })
-        } else {
-            serde_json::json!({ "text": self.text })
+            v["prompt"] = serde_json::json!(p);
         }
+        if let Some(c) = &self.card {
+            v["card"] = c.clone();
+        }
+        v
     }
 }
 
@@ -117,12 +128,14 @@ pub fn run_at(args: &GoalArgs, home: &Path, cwd: &Path, session: &str) -> anyhow
     let store = Store::new(home)?;
     match &args.command {
         // `/goal` bare — status of the active goal.
-        None => Ok(Reply::text(status_line(&store))),
+        None => Ok(status_reply(&store)),
         Some(GoalCommand::New { desc }) => {
             ensure!(!desc.is_empty(), "usage: /goal new <description>");
             create(&store, &desc.join(" "), cwd, session)
         }
-        Some(GoalCommand::List) => Ok(Reply::text(list(&store))),
+        Some(GoalCommand::List { scope }) => {
+            Ok(list_reply(&store, scope.as_deref() == Some("all")))
+        }
         Some(GoalCommand::Show { id }) => show(&store, id.as_deref()),
         Some(GoalCommand::Done { arg }) => done(&store, arg.as_deref()),
         Some(GoalCommand::Check { n, id }) => check_item(&store, *n, id.as_deref()),
@@ -141,6 +154,111 @@ pub fn run_at(args: &GoalArgs, home: &Path, cwd: &Path, session: &str) -> anyhow
     }
 }
 
+fn status_word(g: &crate::goal::Goal) -> String {
+    let mut s = if g.paused && g.status == Status::Active {
+        "paused".to_string()
+    } else {
+        g.status.as_str().to_string()
+    };
+    if g.audit != Audit::None {
+        s.push_str(&format!(" \u{b7} audit {}", g.audit.as_str()));
+    }
+    s
+}
+
+fn goal_card(g: &crate::goal::Goal, rows: Vec<serde_json::Value>) -> serde_json::Value {
+    let (done, total) = g.progress();
+    let mut card = serde_json::json!({
+        "title": "Goal",
+        "status": format!("{} \u{b7} {}", status_word(g), g.id),
+        "rows": rows,
+    });
+    if total > 0 {
+        card["meter"] = serde_json::json!([done, total]);
+    }
+    card
+}
+
+fn row(text: impl Into<String>) -> serde_json::Value {
+    serde_json::json!({ "text": text.into() })
+}
+
+fn dim_row(text: impl Into<String>) -> serde_json::Value {
+    serde_json::json!({ "text": text.into(), "dim": true })
+}
+
+fn mark_row(mark: &str, text: impl Into<String>) -> serde_json::Value {
+    serde_json::json!({ "mark": mark, "text": text.into() })
+}
+
+fn note(g: &crate::goal::Goal, plain: String, shown: impl Into<String>) -> Reply {
+    Reply::card(plain, goal_card(g, vec![row(shown)]))
+}
+
+fn item_text(text: &str) -> String {
+    let t = text.trim_start();
+    let digits = t.chars().take_while(char::is_ascii_digit).count();
+    match t[digits..].strip_prefix(". ") {
+        Some(rest) if digits > 0 => rest.to_string(),
+        _ => t.to_string(),
+    }
+}
+
+fn headline(g: &crate::goal::Goal) -> String {
+    if g.title.is_empty() {
+        g.desc.lines().next().unwrap_or_default().to_string()
+    } else {
+        g.title.clone()
+    }
+}
+
+fn status_reply(store: &Store) -> Reply {
+    let Some(g) = store.active() else {
+        return Reply::text("no active goal \u{2014} /goal <description> starts one\n");
+    };
+    let mut rows = vec![row(headline(&g))];
+    if let Some((n, item)) = g.next_open() {
+        rows.push(mark_row("next", format!("#{n} {}", item_text(item))));
+    }
+    rows.push(dim_row(
+        "/goal show \u{b7} check <n> \u{b7} done \u{b7} drop \u{b7} audit \u{b7} list",
+    ));
+    Reply::card(status_line(store), goal_card(&g, rows))
+}
+
+fn list_reply(store: &Store, all: bool) -> Reply {
+    let every = store.list();
+    if every.is_empty() {
+        return Reply::text(list(store));
+    }
+    let live = |g: &crate::goal::Goal| g.status == Status::Active;
+    let goals: Vec<_> = every.iter().filter(|g| all || live(g)).collect();
+    let hidden = every.len() - goals.len();
+    let mut rows = Vec::new();
+    for g in &goals {
+        let (done, total) = g.progress();
+        rows.push(mark_row(&format!("{done}/{total}"), headline(g)));
+        rows.push(serde_json::json!({
+            "mark": "",
+            "text": format!("{} \u{b7} {}", g.id, status_word(g)),
+            "dim": true,
+        }));
+    }
+    if goals.is_empty() {
+        rows.push(dim_row("No live goals. /goal <description> starts one."));
+    }
+    if hidden > 0 {
+        rows.push(dim_row(format!(
+            "{hidden} finished or dropped \u{b7} /goal list all"
+        )));
+    }
+    let text: String = goals.iter().map(|g| format!("{}\n", g.summary())).collect();
+    Reply::card(
+        if text.is_empty() { list(store) } else { text },
+        serde_json::json!({ "title": "Goals", "status": format!("{}", goals.len()), "rows": rows }),
+    )
+}
+
 fn status_line(store: &Store) -> String {
     match store.active() {
         Some(g) => {
@@ -148,7 +266,7 @@ fn status_line(store: &Store) -> String {
             if let Some((n, item)) = g.next_open() {
                 s.push_str(&format!("next: #{n} {item}\n"));
             }
-            s.push_str("verbs: /goal show · done [n] · check <n> · drop · audit · list\n");
+            s.push_str("verbs: /goal show · check <n> · done · drop · audit · list\n");
             s
         }
         None => "no active goal — /goal <description> starts one\n".to_string(),
@@ -193,16 +311,36 @@ fn show(store: &Store, id: Option<&str>) -> anyhow::Result<Reply> {
         }
     }
     out.push_str(&format!("doc: {}\n", path.display()));
-    Ok(Reply::text(out))
+    let mut rows = vec![row(headline(&g))];
+    if !g.desc.is_empty()
+        && !g
+            .desc
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .starts_with(&headline(&g))
+    {
+        rows.push(dim_row(g.desc.clone()));
+    }
+    for (n, item) in g.items.iter().enumerate() {
+        let mark = if item.checked { "\u{2713}" } else { "\u{25cb}" };
+        rows.push(mark_row(&format!("{mark} {:>2}", n + 1), item.text.clone()));
+    }
+    for line in g.audit_log.iter().rev().take(5).rev() {
+        rows.push(dim_row(format!("audit \u{b7} {line}")));
+    }
+    rows.push(dim_row(path.display().to_string()));
+    Ok(Reply::card(out, goal_card(&g, rows)))
 }
 
 fn pause(store: &Store) -> anyhow::Result<Reply> {
     let mut g = store.active().context("no active goal")?;
     store.update(&mut g, |g| g.paused = true)?;
-    Ok(Reply::text(format!(
-        "goal {} paused \u{b7} /goal resume continues it\n",
-        g.id
-    )))
+    Ok(note(
+        &g,
+        format!("goal {} paused \u{b7} /goal resume continues it\n", g.id),
+        "Auto-continue is off. /goal resume continues it.",
+    ))
 }
 
 fn resume(store: &Store, session: &str) -> anyhow::Result<Reply> {
@@ -217,6 +355,7 @@ fn resume(store: &Store, session: &str) -> anyhow::Result<Reply> {
     })?;
     Ok(Reply {
         text: format!("goal {} resumed\n", g.id),
+        card: Some(goal_card(&g, vec![row("Auto-continue is back on.")])),
         prompt: Some(format!(
             "Resume work on the active goal {}: \"{}\". Check its state with the goal tool and continue with the next unchecked item.",
             g.id, g.title
@@ -229,6 +368,13 @@ fn create(store: &Store, desc: &str, cwd: &Path, session: &str) -> anyhow::Resul
     let id = goal.id.clone();
     Ok(Reply {
         text: format!("goal {id} created — {}\n", goal.title),
+        card: Some(goal_card(
+            &goal,
+            vec![
+                row(headline(&goal)),
+                dim_row("Drafting the checklist\u{2026}"),
+            ],
+        )),
         prompt: Some(format!(
             "A persistent goal was just created (doc ~/.gray/goals/{id}.md):\n\
             \"{desc}\"\n\n\
@@ -275,11 +421,18 @@ fn done_inner(store: &Store, sel: Option<&str>, n: Option<usize>) -> anyhow::Res
             g.items[n - 1].checked = true;
             g.claim_blocked = false;
         })?;
-        return Ok(Reply::text(if was {
-            format!("item {n} was already checked\n")
+        let (plain, shown) = if was {
+            (
+                format!("item {n} was already checked\n"),
+                format!("Item {n} was already checked."),
+            )
         } else {
-            format!("checked item {n}: {}\n", g.items[n - 1].text)
-        }));
+            (
+                format!("checked item {n}: {}\n", g.items[n - 1].text),
+                format!("\u{2713} {n}  {}", g.items[n - 1].text),
+            )
+        };
+        return Ok(note(&g, plain, shown));
     }
     // Whole-goal done: the user's authority — warn on open items but allow.
     let open = g.open();
@@ -287,27 +440,38 @@ fn done_inner(store: &Store, sel: Option<&str>, n: Option<usize>) -> anyhow::Res
         g.status = Status::Done;
         g.claim_blocked = false;
     })?;
-    Ok(Reply::text(if open.is_empty() {
-        format!(
-            "goal {} marked done{}.\n",
-            g.id,
-            match g.audit {
-                Audit::Pass => " (audit: pass)",
-                Audit::Fail => " (audit: FAIL — rerun /goal audit after fixes)",
-                _ => " — /goal audit verifies it independently",
-            }
+    let (plain, shown) = if open.is_empty() {
+        let (tail, shown) = match g.audit {
+            Audit::Pass => (" (audit: pass)", "Marked done \u{b7} audit pass"),
+            Audit::Fail => (
+                " (audit: FAIL \u{2014} rerun /goal audit after fixes)",
+                "Marked done \u{b7} audit FAIL, rerun /goal audit after fixes",
+            ),
+            _ => (
+                " \u{2014} /goal audit verifies it independently",
+                "Marked done. /goal audit verifies it independently.",
+            ),
+        };
+        (
+            format!("goal {} marked done{tail}.\n", g.id),
+            shown.to_string(),
         )
     } else {
-        format!(
-            "goal {} marked done with {} item(s) still open: {}\n",
-            g.id,
-            open.len(),
-            open.iter()
-                .map(|n| format!("#{n}"))
-                .collect::<Vec<_>>()
-                .join(", ")
+        let list = open
+            .iter()
+            .map(|n| format!("#{n}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        (
+            format!(
+                "goal {} marked done with {} item(s) still open: {list}\n",
+                g.id,
+                open.len()
+            ),
+            format!("Marked done with {} item(s) still open: {list}", open.len()),
         )
-    }))
+    };
+    Ok(note(&g, plain, shown))
 }
 
 fn drop_goal(store: &Store, id: Option<&str>) -> anyhow::Result<Reply> {
@@ -316,11 +480,15 @@ fn drop_goal(store: &Store, id: Option<&str>) -> anyhow::Result<Reply> {
         bail!("no goal matching '{sel}'");
     };
     store.update(&mut g, |g| g.status = Status::Dropped)?;
-    Ok(Reply::text(format!(
-        "goal {} dropped (kept at {} — delete the file to forget it)\n",
-        g.id,
-        g.path(&store.home).display()
-    )))
+    let path = g.path(&store.home).display().to_string();
+    Ok(note(
+        &g,
+        format!(
+            "goal {} dropped (kept at {path} — delete the file to forget it)\n",
+            g.id
+        ),
+        format!("Dropped. Kept at {path}."),
+    ))
 }
 
 fn kickoff(store: &Store, id: Option<&str>, cwd: &Path) -> anyhow::Result<Reply> {
@@ -340,10 +508,10 @@ fn kickoff(store: &Store, id: Option<&str>, cwd: &Path) -> anyhow::Result<Reply>
 pub fn usage() -> String {
     "/goal — persistent goals + independent completion audit\n\
      /goal <desc>   create a goal (the agent drafts the ordered checklist)\n\
-     /goal list     all goals (* = active)\n\
+     /goal list [all]  live goals (all: include finished)\n\
      /goal show [id] goal doc summary + path\n\
-     /goal done [n] check item n, or mark the goal done\n\
-     /goal check <n> check item n\n\
+     /goal check <n> check off item n\n\
+     /goal done     mark the goal done\n\
      /goal drop [id] drop a goal (file kept, status=dropped)\n\
      /goal pause    stop auto-continuing the active goal\n\
      /goal resume   auto-continue the active goal in this session\n\
@@ -459,6 +627,22 @@ pub fn tool_call(store: &Store, args: &serde_json::Value, session: &str) -> (Str
                     out.push_str(&progress_line(&g));
                     (out, false)
                 }
+                Err(e) => (format!("goal: {e:#}"), true),
+            }
+        }
+        "set_title" => {
+            let title = args
+                .get("title")
+                .and_then(|t| t.as_str())
+                .map(|t| t.split_whitespace().collect::<Vec<_>>().join(" "))
+                .unwrap_or_default();
+            if title.is_empty() {
+                return ("set_title needs a non-empty `title`".into(), true);
+            }
+            let title: String = title.chars().take(80).collect();
+            let mut g = goal;
+            match store.update(&mut g, |g| g.title = title.clone()) {
+                Ok(()) => (format!("title: {title}"), false),
                 Err(e) => (format!("goal: {e:#}"), true),
             }
         }

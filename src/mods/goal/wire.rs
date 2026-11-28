@@ -73,8 +73,8 @@ pub fn on_turn_end(params: &serde_json::Value) {
     let Ok(store) = Store::new(&home) else {
         return;
     };
-    if let Some((card, prompt)) = crate::goal::continuation(&store, params) {
-        crate::goal::queue_continuation(&home, session_id(params), &card, &prompt);
+    if let Some((card, prompt, spec)) = crate::goal::continuation(&store, params) {
+        crate::goal::queue_continuation(&home, session_id(params), &card, &prompt, spec);
     }
 }
 

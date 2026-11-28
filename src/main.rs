@@ -148,6 +148,7 @@ fn manifest(parts: &parts::Parts) -> Value {
     let mut completion: Vec<Value> = Vec::new();
     let mut capabilities: Vec<Value> = Vec::new();
     let mut descriptions = serde_json::Map::new();
+    let mut turn_local = serde_json::Map::new();
     let enabled: [(&str, Value); 8] = [
         ("todo", todo::manifest_todo()),
         ("kanban", kanban::manifest_kanban()),
@@ -169,6 +170,7 @@ fn manifest(parts: &parts::Parts) -> Value {
         union_completion(&mut completion, m);
         union_strs(&mut capabilities, m, "capabilities");
         union_map(&mut descriptions, m, "command_descriptions");
+        union_map(&mut turn_local, m, "turn_local");
     }
     descriptions.insert(META.into(), json!("list the task trackers"));
     json!({
@@ -180,6 +182,7 @@ fn manifest(parts: &parts::Parts) -> Value {
         "tools": tools,
         "commands": commands,
         "command_descriptions": descriptions,
+        "turn_local": turn_local,
         "subcommands": subcommands,
         "completion": completion,
         "hooks": hooks,
