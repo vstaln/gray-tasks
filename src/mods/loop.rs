@@ -47,6 +47,7 @@ const DEFAULT_MAX: u64 = 10;
 const MAX_LEARNINGS: usize = 50;
 const GATE_TIMEOUT_SECS: u64 = 180;
 const GATE_WAIT_SECS: u64 = 12;
+const LIST_MAX: usize = 8;
 const GATE_OUT_TAIL: usize = 3000;
 const REVIEW_TIMEOUT_SECS: u64 = 600;
 /// Under the host's ~330s outer ask TTL.
@@ -127,6 +128,7 @@ pub fn manifest_loop() -> Value {
         ],
         "commands": ["/loop"],
         "command_descriptions": {"/loop": "loop on a goal until its tasks pass"},
+        "turn_local": {"/loop": ["stop", "status", "tasks", "list", "steer", "max"]},
         "hooks": ["agent/before_start"],
         "capabilities": ["host.ask", "host.say", "widget.override"],
         "widget": true,
@@ -220,19 +222,10 @@ pub(crate) fn text_card(text: impl Into<String>, card: Value) -> Value {
     json!({ "text": text.into(), "card": card })
 }
 
-fn receipt(text: &str) -> Value {
-    let shown = text
-        .strip_prefix("loop ")
-        .map(|t| {
-            let mut c = t.chars();
-            c.next()
-                .map(|f| f.to_uppercase().collect::<String>() + c.as_str())
-                .unwrap_or_default()
-        })
-        .unwrap_or_else(|| text.to_string());
+fn receipt(text: &str, status: &str, shown: &str) -> Value {
     text_card(
         text,
-        loop_card(None, "", vec![card_row(None, &shown, false)]),
+        loop_card(None, status, vec![card_row(None, shown, false)]),
     )
 }
 
@@ -1135,7 +1128,7 @@ fn start_goal(session_id: &str, goal: &str, gate: Option<&str>, review: bool) ->
             survives context loss.{gate_line}{review_line}\n\n\
          When the goal is verifiably complete call loop_done with status \"done\"; if it turns out\n\
          to be unachievable call it with \"failed\" and a reason.\n\n\
-         If the loop_* tools aren't in your tool list, use bash instead (same effect):\n\
+         Drive the loop from bash (the loop_* tools, where you have them, do the same):\n\
          `{cli} task add \"<text>\"` · `{cli} task pass <N>` · `{cli} learn \"<text>\"` ·\n\
          `{cli} done \"<reason>\"` · `{cli} fail \"<reason>\"`.",
         path.display(),
@@ -1231,7 +1224,11 @@ fn run_command(argv: &[&str], params: &Value) -> Value {
                 let ok = write_state(&sid, &st).is_ok();
                 purge_wakes(&sid);
                 if ok {
-                    return receipt("loop stopped");
+                    return receipt(
+                        "loop stopped",
+                        "stopped",
+                        "Ended by /loop stop. No further ticks will run.",
+                    );
                 }
             }
             json!({ "text": "no active loop for this session" })
@@ -1355,7 +1352,11 @@ fn run_command(argv: &[&str], params: &Value) -> Value {
                     q.push(json!(msg));
                     st["steer"] = json!(q);
                     if write_state(&sid, &st).is_ok() {
-                        receipt("steering queued for the next tick")
+                        receipt(
+                            "steering queued for the next tick",
+                            "steered",
+                            "Queued for the next tick.",
+                        )
                     } else {
                         json!({ "text": "loop: couldn't write state" })
                     }
@@ -1375,7 +1376,11 @@ fn run_command(argv: &[&str], params: &Value) -> Value {
                 Some(mut st) => {
                     st["max"] = json!(n);
                     if write_state(&sid, &st).is_ok() {
-                        receipt(&format!("loop max → {n}"))
+                        receipt(
+                            &format!("loop max → {n}"),
+                            "cap changed",
+                            &format!("Iteration cap is now {n}."),
+                        )
                     } else {
                         json!({ "text": "loop: couldn't write state" })
                     }
@@ -1385,7 +1390,7 @@ fn run_command(argv: &[&str], params: &Value) -> Value {
         }
         Some("list") => {
             let root = gray_home().join("loop");
-            let mut found: Vec<(String, Value)> = vec![];
+            let mut found: Vec<(String, Value, Option<std::time::SystemTime>)> = vec![];
             if let Ok(rd) = std::fs::read_dir(&root) {
                 for ent in rd.flatten() {
                     let Ok(text) = std::fs::read_to_string(ent.path().join("state.json")) else {
@@ -1395,16 +1400,27 @@ fn run_command(argv: &[&str], params: &Value) -> Value {
                         continue;
                     };
                     let sess = ent.file_name().to_string_lossy().to_string();
-                    found.push((sess[..sess.len().min(8)].to_string(), st));
+                    let age = ent
+                        .path()
+                        .join("state.json")
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .ok();
+                    found.push((sess[..sess.len().min(8)].to_string(), st, age));
                 }
             }
-            found.sort_by(|a, b| a.0.cmp(&b.0));
+            found.sort_by(|a, b| {
+                let live = |s: &Value| s.get("status").and_then(Value::as_str) != Some("running");
+                live(&a.1).cmp(&live(&b.1)).then(b.2.cmp(&a.2))
+            });
             if found.is_empty() {
                 return json!({ "text": "no loops found" });
             }
+            let total = found.len();
+            found.truncate(LIST_MAX);
             let mut lines = vec![];
             let mut rows = vec![];
-            for (sess, st) in &found {
+            for (sess, st, _) in &found {
                 let status = st.get("status").and_then(Value::as_str).unwrap_or("?");
                 let iter = st.get("iter").and_then(Value::as_u64).unwrap_or(0);
                 let max = st.get("max").and_then(Value::as_u64).unwrap_or(DEFAULT_MAX);
@@ -1424,9 +1440,16 @@ fn run_command(argv: &[&str], params: &Value) -> Value {
                 ));
                 rows.push(card_row(Some(""), &format!("{sess} \u{b7} {status}"), true));
             }
+            if total > found.len() {
+                rows.push(card_row(
+                    None,
+                    &format!("{} older not shown", total - found.len()),
+                    true,
+                ));
+            }
             text_card(
                 format!("loops ({}):\n{}", lines.len(), lines.join("\n")),
-                json!({ "title": "Loops", "status": found.len().to_string(), "rows": rows }),
+                json!({ "title": "Loops", "status": total.to_string(), "rows": rows }),
             )
         }
         _ => json!({ "text": help_text() }),

@@ -57,14 +57,13 @@ pub fn args_for(argv: Vec<String>) -> Result<GoalArgs, clap::Error> {
 pub enum GoalCommand {
     /// Create a goal and hand the session a planning prompt
     New { desc: Vec<String> },
-    /// List every goal
-    List,
+    /// List live goals; `list all` includes finished and dropped ones
+    List { scope: Option<String> },
     /// Show one goal doc (default: the active goal)
     Show { id: Option<String> },
-    /// `done` — mark the goal done; `done <n>` — check item n;
-    /// `done <id>` — mark that goal done
+    /// Mark the goal done (`done <id>` for another goal)
     Done { arg: Option<String> },
-    /// Check item n explicitly (alias of `done <n>`)
+    /// Check off item n
     Check { n: usize, id: Option<String> },
     /// Drop a goal (kept on disk, status=dropped)
     Drop { id: Option<String> },
@@ -134,7 +133,9 @@ pub fn run_at(args: &GoalArgs, home: &Path, cwd: &Path, session: &str) -> anyhow
             ensure!(!desc.is_empty(), "usage: /goal new <description>");
             create(&store, &desc.join(" "), cwd, session)
         }
-        Some(GoalCommand::List) => Ok(list_reply(&store)),
+        Some(GoalCommand::List { scope }) => {
+            Ok(list_reply(&store, scope.as_deref() == Some("all")))
+        }
         Some(GoalCommand::Show { id }) => show(&store, id.as_deref()),
         Some(GoalCommand::Done { arg }) => done(&store, arg.as_deref()),
         Some(GoalCommand::Check { n, id }) => check_item(&store, *n, id.as_deref()),
@@ -220,16 +221,19 @@ fn status_reply(store: &Store) -> Reply {
         rows.push(mark_row("next", format!("#{n} {}", item_text(&item))));
     }
     rows.push(dim_row(
-        "/goal show \u{b7} done [n] \u{b7} check <n> \u{b7} drop \u{b7} audit \u{b7} list",
+        "/goal show \u{b7} check <n> \u{b7} done \u{b7} drop \u{b7} audit \u{b7} list",
     ));
     Reply::card(status_line(store), goal_card(&g, rows))
 }
 
-fn list_reply(store: &Store) -> Reply {
-    let goals = store.list();
-    if goals.is_empty() {
+fn list_reply(store: &Store, all: bool) -> Reply {
+    let every = store.list();
+    if every.is_empty() {
         return Reply::text(list(store));
     }
+    let live = |g: &crate::goal::Goal| g.status == Status::Active;
+    let goals: Vec<_> = every.iter().filter(|g| all || live(g)).collect();
+    let hidden = every.len() - goals.len();
     let mut rows = Vec::new();
     for g in &goals {
         let (done, total) = g.progress();
@@ -240,8 +244,17 @@ fn list_reply(store: &Store) -> Reply {
             "dim": true,
         }));
     }
+    if goals.is_empty() {
+        rows.push(dim_row("No live goals. /goal <description> starts one."));
+    }
+    if hidden > 0 {
+        rows.push(dim_row(&format!(
+            "{hidden} finished or dropped \u{b7} /goal list all"
+        )));
+    }
+    let text: String = goals.iter().map(|g| format!("{}\n", g.summary())).collect();
     Reply::card(
-        list(store),
+        if text.is_empty() { list(store) } else { text },
         serde_json::json!({ "title": "Goals", "status": format!("{}", goals.len()), "rows": rows }),
     )
 }
@@ -253,7 +266,7 @@ fn status_line(store: &Store) -> String {
             if let Some((n, item)) = g.next_open() {
                 s.push_str(&format!("next: #{n} {item}\n"));
             }
-            s.push_str("verbs: /goal show · done [n] · check <n> · drop · audit · list\n");
+            s.push_str("verbs: /goal show · check <n> · done · drop · audit · list\n");
             s
         }
         None => "no active goal — /goal <description> starts one\n".to_string(),
@@ -495,10 +508,10 @@ fn kickoff(store: &Store, id: Option<&str>, cwd: &Path) -> anyhow::Result<Reply>
 pub fn usage() -> String {
     "/goal — persistent goals + independent completion audit\n\
      /goal <desc>   create a goal (the agent drafts the ordered checklist)\n\
-     /goal list     all goals (* = active)\n\
+     /goal list [all]  live goals (all: include finished)\n\
      /goal show [id] goal doc summary + path\n\
-     /goal done [n] check item n, or mark the goal done\n\
-     /goal check <n> check item n\n\
+     /goal check <n> check off item n\n\
+     /goal done     mark the goal done\n\
      /goal drop [id] drop a goal (file kept, status=dropped)\n\
      /goal pause    stop auto-continuing the active goal\n\
      /goal resume   auto-continue the active goal in this session\n\

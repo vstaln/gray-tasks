@@ -26,16 +26,14 @@ pub const COMMANDS: &[&str] = &["/goal"];
 pub const TOOL_NAME: &str = "goal";
 /// Host completer vocabulary for `/goal <tab>` and `gray goal <tab>`.
 pub const COMPLETION: &[(&str, &str)] = &[
-    ("new", "start a goal and plan its checklist"),
-    ("list", "list every goal"),
+    ("list", "active goals; `list all` includes finished"),
     ("show", "show one goal doc, default the active goal"),
-    ("done", "mark a goal done, or check item n"),
-    ("check", "check item n explicitly"),
+    ("check", "check off item n"),
+    ("done", "mark the goal done"),
     ("drop", "drop a goal, keeping it on disk"),
     ("pause", "stop auto-continuing the active goal"),
     ("resume", "auto-continue the active goal in this session"),
     ("audit", "run the independent completion auditor"),
-    ("help", "usage and verbs"),
 ];
 
 /// `~/.gray`, overridable with `GRAY_HOME` (same rule as the host).
@@ -529,6 +527,7 @@ pub fn manifest_goal() -> serde_json::Value {
         "sidecar_args": ["sidecar"],
         "tools": [tool_definition()],
         "commands": COMMANDS,
+        "turn_local": {"/goal": ["", "show", "list", "pause", "resume"]},
         "command_descriptions": {"/goal": "track a goal checklist and claim it done"},
         "hooks": ["prompt/context", "agent/before_start", "turn_end"],
         "description": "persistent goal checklists that survive sessions",
