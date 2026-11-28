@@ -462,6 +462,22 @@ pub fn tool_call(store: &Store, args: &serde_json::Value, session: &str) -> (Str
                 Err(e) => (format!("goal: {e:#}"), true),
             }
         }
+        "set_title" => {
+            let title = args
+                .get("title")
+                .and_then(|t| t.as_str())
+                .map(|t| t.split_whitespace().collect::<Vec<_>>().join(" "))
+                .unwrap_or_default();
+            if title.is_empty() {
+                return ("set_title needs a non-empty `title`".into(), true);
+            }
+            let title: String = title.chars().take(80).collect();
+            let mut g = goal;
+            match store.update(&mut g, |g| g.title = title.clone()) {
+                Ok(()) => (format!("title: {title}"), false),
+                Err(e) => (format!("goal: {e:#}"), true),
+            }
+        }
         "add_item" => {
             let item = args.get("item").and_then(|i| i.as_str()).unwrap_or("");
             if item.trim().is_empty() {
