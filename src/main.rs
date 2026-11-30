@@ -634,3 +634,25 @@ fn main() -> std::io::Result<()> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_with_only_loop_enabled_claims_turn_end() {
+        let parts = parts::Parts::from_enabled(&["loop"], PARTS);
+        let m = manifest(&parts);
+        let hooks: Vec<&str> = m["hooks"]
+            .as_array()
+            .expect("hooks array")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            hooks.contains(&"turn_end"),
+            "expected merged manifest with only loop enabled to claim turn_end, got {hooks:?}"
+        );
+        assert!(hooks.contains(&"agent/before_start"));
+    }
+}
