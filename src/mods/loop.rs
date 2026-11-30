@@ -129,7 +129,7 @@ pub fn manifest_loop() -> Value {
         "commands": ["/loop"],
         "command_descriptions": {"/loop": "loop on a goal until its tasks pass"},
         "turn_local": {"/loop": ["stop", "status", "tasks", "list", "steer", "max"]},
-        "hooks": ["agent/before_start"],
+        "hooks": ["agent/before_start", "turn_end"],
         "capabilities": ["host.ask", "host.say", "widget.override"],
         "widget": true,
     })
@@ -2305,7 +2305,7 @@ mod tests {
         let m = call("plugin/manifest", Value::Null)["result"].clone();
         assert_eq!(m["name"], "loop");
         assert_eq!(m["protocol"], "2.0");
-        assert_eq!(m["hooks"], json!(["agent/before_start"]));
+        assert_eq!(m["hooks"], json!(["agent/before_start", "turn_end"]));
         assert_eq!(m["tools"][0]["name"], "loop_done");
     }
 
