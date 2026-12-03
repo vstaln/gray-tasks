@@ -66,6 +66,15 @@ fn session_id(params: &serde_json::Value) -> &str {
     params["session"]["id"].as_str().unwrap_or("")
 }
 
+pub fn on_input_submit(params: &serde_json::Value) {
+    let Ok(home) = crate::goal::gray_home() else {
+        return;
+    };
+    if let Ok(store) = Store::new(&home) {
+        crate::goal::note_input(&store, params);
+    }
+}
+
 pub fn on_turn_end(params: &serde_json::Value) {
     let Ok(home) = crate::goal::gray_home() else {
         return;

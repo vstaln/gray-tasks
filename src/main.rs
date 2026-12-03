@@ -447,6 +447,12 @@ fn handle_inner(
                 json!({ "text": format!("unknown command {name} — try {META}") })
             }
         }
+        "input/submit" => {
+            if parts.on("goal") {
+                goal::wire::on_input_submit(&params);
+            }
+            json!({})
+        }
         "plugin/shutdown" => return (Some(json!({ "id": id, "result": {} })), true),
         _ => {
             let error = json!({ "code": -32601, "message": format!("method not found: {method}") });
