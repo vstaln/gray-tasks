@@ -492,16 +492,20 @@ pub fn tool_definition() -> serde_json::Value {
         "name": TOOL_NAME,
         "label": "Goal",
         "preview": "\u{b7} {action|verb}",
-        "description": "Read and update the persistent goal's ordered checklist, and claim completion. \
-            Actions: `status` (active goal summary), `set_items` (replace the whole checklist — pass `items`), \
-            `add_item` (append — pass `item`), `set_title` (rename the goal — pass `title`, a short phrase), `check_item` / `uncheck_item` (toggle — pass `n`, the 1-based item number), \
+        "description": "Read, create, and manage persistent goals and their ordered checklists. \
+            Actions: `status` (active goal summary), `new` (start a goal — pass `title`, optionally `items`), \
+            `list` (list goals; pass `all: true` to include finished and dropped), `show` (full goal doc; optional `goal_id`), \
+            `set_items` (replace the whole checklist — pass `items`), `add_item` (append — pass `item`), \
+            `set_title` (rename the goal — pass `title`, a short phrase), `check_item` / `uncheck_item` (toggle — pass `n`, the 1-based item number), \
+            `pause` (stop auto-continuing the active goal), `resume` (clear pause and reset stalls to resume auto-continuing), \
+            `drop` (drop a goal, keeping it on disk; optional `goal_id`), \
             `complete` (claim the goal done; refused while items stay open — an independent auditor, /goal audit, does the grading).",
         "parameters": {
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["status", "set_title", "set_items", "add_item", "check_item", "uncheck_item", "complete"],
+                    "enum": ["status", "new", "list", "show", "set_title", "set_items", "add_item", "check_item", "uncheck_item", "pause", "resume", "drop", "complete"],
                     "description": "Default: status."
                 },
                 "goal_id": {
@@ -511,11 +515,12 @@ pub fn tool_definition() -> serde_json::Value {
                 "items": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "set_items: the full ordered checklist."
+                    "description": "set_items / new: the ordered checklist."
                 },
-                "title": {"type": "string", "description": "set_title: the new goal title, under 8 words."},
+                "title": {"type": "string", "description": "set_title: the new goal title, under 8 words; new: the goal title or description."},
                 "item": {"type": "string", "description": "add_item: text of the item to append."},
-                "n": {"type": "integer", "description": "check_item/uncheck_item: 1-based item number."}
+                "n": {"type": "integer", "description": "check_item/uncheck_item: 1-based item number."},
+                "all": {"type": "boolean", "description": "list: include finished and dropped goals."}
             }
         }
     })
@@ -714,7 +719,7 @@ pub fn continuation(
          (files, command output, the running program). Treat uncertainty as not done. \
          Do not shrink or redefine the objective. Call action=complete only when every item is verifiably done. \
          If you are blocked on a decision only the user can make, ask with request_user_input. \
-         After {limit} turns in a row with no checklist progress, the goal pauses until the user runs /goal resume.",
+         After {limit} turns in a row with no checklist progress, the goal pauses until you (action=resume) or the user (/goal resume) resumes it.",
         lead = continuation_lead(&goal.id),
         desc = goal.desc,
         limit = STALL_LIMIT,

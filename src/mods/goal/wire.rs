@@ -57,8 +57,7 @@ fn tool_call(home: &Path, params: &serde_json::Value) -> serde_json::Value {
             return serde_json::json!({ "content": format!("goal: {e:#}"), "is_error": true });
         }
     };
-    let _ = cwd;
-    let (content, is_error) = cli::tool_call(&store, &args, session_id(params));
+    let (content, is_error) = cli::tool_call(&store, &args, &cwd, session_id(params));
     serde_json::json!({ "content": content, "is_error": is_error })
 }
 
