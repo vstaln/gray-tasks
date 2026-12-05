@@ -33,6 +33,10 @@ pub const COMPLETION: &[(&str, &str)] = &[
     ("drop", "drop a goal, keeping it on disk"),
     ("pause", "stop auto-continuing the active goal"),
     ("resume", "auto-continue the active goal in this session"),
+    (
+        "wait",
+        "wait for something that will wake this session: no stall, no pause",
+    ),
     ("audit", "run the independent completion auditor"),
 ];
 
@@ -135,6 +139,7 @@ pub struct Goal {
     pub paused: bool,
     pub stalls: u32,
     pub continuing: bool,
+    pub waiting: String,
     pub seen: String,
     /// Session cwd captured at creation (fallback audit cwd).
     pub cwd: String,
@@ -197,6 +202,9 @@ impl Goal {
         if !self.title.is_empty() {
             s.push_str(&format!(" — {}", self.title));
         }
+        if !self.waiting.is_empty() {
+            s.push_str(&format!(" · waiting on {}", self.waiting));
+        }
         if self.audit != Audit::None {
             s.push_str(&format!(" · audit: {}", self.audit.as_str()));
         }
@@ -216,6 +224,7 @@ impl Goal {
         out.push_str(&format!("paused: {}\n", self.paused));
         out.push_str(&format!("stalls: {}\n", self.stalls));
         out.push_str(&format!("continuing: {}\n", self.continuing));
+        out.push_str(&format!("waiting: {}\n", self.waiting));
         out.push_str(&format!("seen: {}\n", self.seen));
         out.push_str(&format!("cwd: {}\n", self.cwd));
         out.push_str(&format!("created: {}\n", self.created));
@@ -315,6 +324,7 @@ impl Goal {
             paused: get("paused").trim() == "true",
             stalls: get("stalls").trim().parse().unwrap_or(0),
             continuing: get("continuing").trim() == "true",
+            waiting: get("waiting"),
             seen: get("seen"),
             cwd: get("cwd"),
             created: get("created"),
@@ -451,6 +461,7 @@ impl Store {
             paused: false,
             stalls: 0,
             continuing: false,
+            waiting: String::new(),
             seen: String::new(),
             cwd: cwd.to_string_lossy().into_owned(),
             created: now.clone(),
@@ -498,6 +509,7 @@ pub fn tool_definition() -> serde_json::Value {
             `set_items` (replace the whole checklist — pass `items`), `add_item` (append — pass `item`), \
             `set_title` (rename the goal — pass `title`, a short phrase), `check_item` / `uncheck_item` (toggle — pass `n`, the 1-based item number), \
             `pause` (stop auto-continuing the active goal), `resume` (clear pause and reset stalls to resume auto-continuing), \
+            `wait` (wait for something that will wake this session, such as a subagent report, a background job or a scheduled check — pass `reason`; nothing is queued and nothing stalls until the next input), \
             `drop` (drop a goal, keeping it on disk; optional `goal_id`), \
             `complete` (claim the goal done; refused while items stay open — an independent auditor, /goal audit, does the grading).",
         "parameters": {
@@ -505,7 +517,7 @@ pub fn tool_definition() -> serde_json::Value {
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["status", "new", "list", "show", "set_title", "set_items", "add_item", "check_item", "uncheck_item", "pause", "resume", "drop", "complete"],
+                    "enum": ["status", "new", "list", "show", "set_title", "set_items", "add_item", "check_item", "uncheck_item", "pause", "resume", "wait", "drop", "complete"],
                     "description": "Default: status."
                 },
                 "goal_id": {
@@ -520,7 +532,8 @@ pub fn tool_definition() -> serde_json::Value {
                 "title": {"type": "string", "description": "set_title: the new goal title, under 8 words; new: the goal title or description."},
                 "item": {"type": "string", "description": "add_item: text of the item to append."},
                 "n": {"type": "integer", "description": "check_item/uncheck_item: 1-based item number."},
-                "all": {"type": "boolean", "description": "list: include finished and dropped goals."}
+                "all": {"type": "boolean", "description": "list: include finished and dropped goals."},
+                "reason": {"type": "string", "description": "wait: what the goal is waiting on, a short phrase."}
             }
         }
     })
@@ -536,7 +549,7 @@ pub fn manifest_goal() -> serde_json::Value {
         "sidecar_args": ["sidecar"],
         "tools": [tool_definition()],
         "commands": COMMANDS,
-        "turn_local": {"/goal": ["", "show", "list", "pause", "resume"]},
+        "turn_local": {"/goal": ["", "show", "list", "pause", "resume", "wait"]},
         "command_descriptions": {"/goal": "track a goal checklist and claim it done"},
         "hooks": ["prompt/context", "agent/before_start", "input/submit", "turn_end"],
         "description": "persistent goal checklists that survive sessions",
@@ -643,13 +656,17 @@ pub fn note_input(store: &Store, params: &serde_json::Value) {
     let continuing = text.contains(&continuation_lead(&goal.id));
     let automated = AUTOMATED_PREFIXES.iter().any(|p| text.starts_with(p));
     let reset = !continuing && !automated && goal.stalls > 0;
-    if continuing == goal.continuing && !reset {
+    let woken = !continuing && !goal.waiting.is_empty();
+    if continuing == goal.continuing && !reset && !woken {
         return;
     }
     let _ = store.update(&mut goal, |g| {
         g.continuing = continuing;
         if reset {
             g.stalls = 0;
+        }
+        if woken {
+            g.waiting = String::new();
         }
     });
 }
@@ -677,6 +694,14 @@ pub fn continuation(
     let key = progress_key(&goal);
     let progressed = key != goal.seen;
     if goal.paused && !progressed {
+        return None;
+    }
+    if !goal.waiting.is_empty() {
+        let _ = store.update(&mut goal, |g| {
+            g.seen = key;
+            g.stalls = 0;
+            g.continuing = false;
+        });
         return None;
     }
     let stalls = if progressed {
@@ -719,6 +744,8 @@ pub fn continuation(
          (files, command output, the running program). Treat uncertainty as not done. \
          Do not shrink or redefine the objective. Call action=complete only when every item is verifiably done. \
          If you are blocked on a decision only the user can make, ask with request_user_input. \
+         If everything left depends on something that will wake this session later (a subagent report, a background job or a scheduled check), \
+         call the goal tool with action=wait and a `reason` instead of spending turns on it. \
          After {limit} turns in a row with no checklist progress, the goal pauses until you (action=resume) or the user (/goal resume) resumes it.",
         lead = continuation_lead(&goal.id),
         desc = goal.desc,
@@ -787,10 +814,13 @@ pub fn footer_status(store: &Store, sid: &str) -> String {
     if sid.is_empty() || goal.session != sid {
         return String::new();
     }
+    let (done, total) = goal.progress();
     if goal.paused {
         return "\u{25ce} goal paused".to_string();
     }
-    let (done, total) = goal.progress();
+    if !goal.waiting.is_empty() {
+        return format!("\u{25ce} goal waiting \u{b7} {done}/{total}");
+    }
     format!("\u{25ce} pursuing goal \u{b7} {done}/{total}")
 }
 

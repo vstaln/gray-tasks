@@ -28,6 +28,7 @@ pub const VERBS: &[&str] = &[
     "drop",
     "pause",
     "resume",
+    "wait",
     "audit",
     "audit-run",
     "help",
@@ -71,6 +72,10 @@ pub enum GoalCommand {
     Pause,
     /// Auto-continue the active goal in this session
     Resume,
+    #[command(
+        about = "Wait for something that will wake this session: no stall and no pause until the next input"
+    )]
+    Wait { reason: Vec<String> },
     /// Spawn the independent completion auditor
     Audit { id: Option<String> },
     /// `audit-run` — internal: the detached audit child
@@ -142,6 +147,7 @@ pub fn run_at(args: &GoalArgs, home: &Path, cwd: &Path, session: &str) -> anyhow
         Some(GoalCommand::Drop { id }) => drop_goal(&store, id.as_deref()),
         Some(GoalCommand::Pause) => pause(&store),
         Some(GoalCommand::Resume) => resume(&store, session),
+        Some(GoalCommand::Wait { reason }) => wait(&store, &reason.join(" ")),
         Some(GoalCommand::Audit { id }) => kickoff(&store, id.as_deref(), cwd),
         Some(GoalCommand::AuditRun { id, cwd: c }) => {
             let dir = c
@@ -343,11 +349,39 @@ fn pause(store: &Store) -> anyhow::Result<Reply> {
     ))
 }
 
+fn wait(store: &Store, reason: &str) -> anyhow::Result<Reply> {
+    let mut g = store.active().context("no active goal")?;
+    let reason: String = reason
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(120)
+        .collect();
+    anyhow::ensure!(
+        !reason.is_empty(),
+        "wait needs a `reason`: what will wake this session"
+    );
+    store.update(&mut g, |g| {
+        g.waiting = reason.clone();
+        g.paused = false;
+        g.stalls = 0;
+    })?;
+    Ok(note(
+        &g,
+        format!("goal {} waiting on {reason}\n", g.id),
+        format!(
+            "Waiting on {reason}. Nothing is queued until the next input reaches this session."
+        ),
+    ))
+}
+
 fn resume(store: &Store, session: &str) -> anyhow::Result<Reply> {
     let mut g = store.active().context("no active goal")?;
     store.update(&mut g, |g| {
         g.paused = false;
         g.stalls = 0;
+        g.waiting = String::new();
         g.seen = String::new();
         if !session.is_empty() {
             g.session = session.to_string();
@@ -649,6 +683,12 @@ pub fn tool_call(
         "show" => return reply_result(show(store, sel_opt)),
         "pause" => return reply_result(pause(store)),
         "resume" => return reply_result(resume(store, session)),
+        "wait" => {
+            return reply_result(wait(
+                store,
+                args.get("reason").and_then(|r| r.as_str()).unwrap_or(""),
+            ));
+        }
         "drop" => return reply_result(drop_goal(store, sel_opt)),
         _ => {}
     }
