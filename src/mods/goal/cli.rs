@@ -720,6 +720,9 @@ pub fn tool_call(
             }
             out.push_str(&rows(&goal));
             out.push_str(&progress_line(&goal));
+            if !goal.waiting.is_empty() {
+                out.push_str(&format!("waiting on: {}\n", goal.waiting));
+            }
             (out, false)
         }
         "set_items" => {
