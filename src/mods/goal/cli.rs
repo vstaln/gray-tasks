@@ -39,7 +39,7 @@ pub const VERBS: &[&str] = &[
 pub fn args_for(argv: Vec<String>) -> Result<GoalArgs, clap::Error> {
     let verb = argv
         .first()
-        .map(|a| VERBS.contains(&a.to_ascii_lowercase().as_str()))
+        .map(|a| a.starts_with('-') || VERBS.contains(&a.to_ascii_lowercase().as_str()))
         .unwrap_or(false);
     if !argv.is_empty() && !verb {
         return Ok(GoalArgs {
