@@ -541,7 +541,7 @@ fn part_cli(part: &str, args: &[String], parts: &parts::Parts) -> std::io::Resul
                         std::process::exit(1);
                     }
                 },
-                Err(e) => std::process::exit(if e.use_stderr() { 1 } else { 0 }),
+                Err(e) => e.exit(),
             }
             Ok(())
         }

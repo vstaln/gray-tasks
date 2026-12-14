@@ -3,6 +3,7 @@
 //! "run this prompt" (the `/goal <desc>` creation path feeds the session a
 //! planning prompt — the checklist is drafted conversationally, not by us).
 
+use clap::error::ErrorKind;
 use clap::{Args, Parser, Subcommand};
 use std::path::Path;
 
@@ -38,7 +39,7 @@ pub const VERBS: &[&str] = &[
 pub fn args_for(argv: Vec<String>) -> Result<GoalArgs, clap::Error> {
     let verb = argv
         .first()
-        .map(|a| VERBS.contains(&a.to_ascii_lowercase().as_str()))
+        .map(|a| a.starts_with('-') || VERBS.contains(&a.to_ascii_lowercase().as_str()))
         .unwrap_or(false);
     if !argv.is_empty() && !verb {
         return Ok(GoalArgs {
@@ -50,7 +51,20 @@ pub fn args_for(argv: Vec<String>) -> Result<GoalArgs, clap::Error> {
         #[command(flatten)]
         args: GoalArgs,
     }
-    Argv::try_parse_from(std::iter::once("goal".to_string()).chain(argv)).map(|a| a.args)
+    match Argv::try_parse_from(std::iter::once("goal".to_string()).chain(argv.iter().cloned())) {
+        Ok(a) => Ok(a.args),
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::InvalidSubcommand | ErrorKind::UnknownArgument
+            ) =>
+        {
+            Ok(GoalArgs {
+                command: Some(GoalCommand::New { desc: argv }),
+            })
+        }
+        Err(e) => Err(e),
+    }
 }
 
 #[derive(Subcommand, Debug, Clone)]
