@@ -47,6 +47,16 @@ impl Parts {
         self.on.get(name).copied().unwrap_or(false)
     }
 
+    #[cfg(test)]
+    pub fn from_enabled(enabled: &[&'static str], all: &[Part]) -> Self {
+        Self {
+            on: all
+                .iter()
+                .map(|p| (p.name, enabled.contains(&p.name)))
+                .collect(),
+        }
+    }
+
     pub fn manifest(&self, all: &[Part]) -> Value {
         Value::Array(
             all.iter()
