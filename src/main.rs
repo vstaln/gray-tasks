@@ -541,7 +541,7 @@ fn part_cli(part: &str, args: &[String], parts: &parts::Parts) -> std::io::Resul
                         std::process::exit(1);
                     }
                 },
-                Err(e) => std::process::exit(if e.use_stderr() { 1 } else { 0 }),
+                Err(e) => e.exit(),
             }
             Ok(())
         }
@@ -638,5 +638,27 @@ fn main() -> std::io::Result<()> {
             eprintln!("unknown part '{other}'\n\n{}", usage(&parts));
             std::process::exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_with_only_loop_enabled_claims_turn_end() {
+        let parts = parts::Parts::from_enabled(&["loop"], PARTS);
+        let m = manifest(&parts);
+        let hooks: Vec<&str> = m["hooks"]
+            .as_array()
+            .expect("hooks array")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            hooks.contains(&"turn_end"),
+            "expected merged manifest with only loop enabled to claim turn_end, got {hooks:?}"
+        );
+        assert!(hooks.contains(&"agent/before_start"));
     }
 }
