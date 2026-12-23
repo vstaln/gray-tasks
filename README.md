@@ -10,6 +10,7 @@ be switched on or off on its own.
 | `kanban` | `gray-kanban` | — | `/kanban` | `~/.gray/kanban/` |
 | `goal` | `gray-goal` | `goal` | `/goal` | `~/.gray/goals/` |
 | `loop` | `gray-loop` | `loop_done`, `loop_wakeup`, `loop_task`, `loop_learn` | `/loop` | `~/.gray/loop/` |
+| `monitor` | | `monitor` | `/monitor` | none; monitors end with the session |
 | `gsd` | `gray-gsd` | `gsd_task` | `/gsd` | `<cwd>/.gsd/` |
 | `workflows` | `gray-workflows` | — | `/workflow`, `/workflows`, `/deep-research` | `<cwd>/.gray/workflows/` |
 | `plan` | `gray-plan` | — | `/plan` | `~/.gray/plan/` |
@@ -69,7 +70,7 @@ every enabled owner are joined with a blank line.
 | Hook | Parts |
 |---|---|
 | `prompt/context` | goal, workflows, plannotator |
-| `agent/before_start` | goal, loop, plan |
+| `agent/before_start` | goal, loop, monitor, plan |
 | `tool/before` | plan (read-only gate) |
 | `event/notify` | loop (`turn_end` paces self-scheduled loops) |
 

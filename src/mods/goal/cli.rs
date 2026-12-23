@@ -162,7 +162,7 @@ pub fn run_at(args: &GoalArgs, home: &Path, cwd: &Path, session: &str) -> anyhow
         Some(GoalCommand::Pause) => pause(&store),
         Some(GoalCommand::Resume) => resume(&store, session),
         Some(GoalCommand::Wait { reason }) => wait(&store, &reason.join(" ")),
-        Some(GoalCommand::Audit { id }) => kickoff(&store, id.as_deref(), cwd),
+        Some(GoalCommand::Audit { id }) => kickoff(&store, id.as_deref(), cwd, session),
         Some(GoalCommand::AuditRun { id, cwd: c }) => {
             let dir = c
                 .as_deref()
@@ -545,7 +545,7 @@ fn drop_goal(store: &Store, id: Option<&str>) -> anyhow::Result<Reply> {
     ))
 }
 
-fn kickoff(store: &Store, id: Option<&str>, cwd: &Path) -> anyhow::Result<Reply> {
+fn kickoff(store: &Store, id: Option<&str>, cwd: &Path, session: &str) -> anyhow::Result<Reply> {
     let sel = id.unwrap_or("");
     let goal = store
         .resolve(sel)
@@ -556,7 +556,7 @@ fn kickoff(store: &Store, id: Option<&str>, cwd: &Path) -> anyhow::Result<Reply>
                 .find(|g| g.status != Status::Dropped)
         })
         .context("no goal to audit")?;
-    Ok(Reply::text(audit::kickoff(store, &goal, cwd)?))
+    Ok(Reply::text(audit::kickoff(store, &goal, cwd, session)?))
 }
 
 pub fn usage() -> String {

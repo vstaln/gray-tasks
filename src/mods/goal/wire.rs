@@ -57,7 +57,16 @@ fn tool_call(home: &Path, params: &serde_json::Value) -> serde_json::Value {
             return serde_json::json!({ "content": format!("goal: {e:#}"), "is_error": true });
         }
     };
-    let (content, is_error) = cli::tool_call(&store, &args, &cwd, session_id(params));
+    let (mut content, is_error) = cli::tool_call(&store, &args, &cwd, session_id(params));
+    if args["action"] == "complete"
+        && !is_error
+        && let Some(goal) = store.resolve(args["goal_id"].as_str().unwrap_or(""))
+    {
+        content = match crate::goal::audit::kickoff(&store, &goal, &cwd, session_id(params)) {
+            Ok(started) => format!("complete claimed \u{b7} {started} End your turn."),
+            Err(e) => format!("complete \u{b7} the audit did not start: {e:#}"),
+        };
+    }
     serde_json::json!({ "content": content, "is_error": is_error })
 }
 

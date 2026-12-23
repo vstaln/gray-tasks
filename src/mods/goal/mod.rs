@@ -511,7 +511,7 @@ pub fn tool_definition() -> serde_json::Value {
             `pause` (stop auto-continuing the active goal), `resume` (clear pause and reset stalls to resume auto-continuing), \
             `wait` (wait for something that will wake this session, such as a subagent report, a background job or a scheduled check — pass `reason`; nothing is queued and nothing stalls until the next input), \
             `drop` (drop a goal, keeping it on disk; optional `goal_id`), \
-            `complete` (claim the goal done; refused while items stay open — an independent auditor, /goal audit, does the grading).",
+            `complete` (claim the goal done; refused while items stay open; an independent checker then audits the result and its verdict arrives as a message, so end your turn).",
         "parameters": {
             "type": "object",
             "properties": {
@@ -564,7 +564,7 @@ pub fn manifest_goal() -> serde_json::Value {
 /// which verbs drive them. Kept to two lines — state rides below it.
 pub const GOAL_POLICY: &str = "Goals: persistent task goals live in ~/.gray/goals and survive sessions. \
     Record checklist progress with the `goal` tool and claim completion through it — \
-    completion is never self-graded: `/goal audit` runs an independent check. \
+    completion is never self-graded: action=complete starts an independent check. \
     The session that owns the active goal keeps taking turns toward it until the goal is complete, dropped or paused. \
     `/goal <desc>` starts a goal; also `list`, `show`, `done`, `drop`, `pause`, `resume`.";
 
@@ -631,7 +631,11 @@ pub fn placeholder_title(desc: &str) -> String {
 
 pub const STALL_LIMIT: u32 = 3;
 
-const AUTOMATED_PREFIXES: [&str; 4] = [
+pub const AUDIT_LEAD: &str = "Goal audit for";
+
+const AUTOMATED_PREFIXES: [&str; 6] = [
+    AUDIT_LEAD,
+    "<monitor-event",
     "\u{21b3} from ",
     "[Background task notification]",
     "Subagent finished",
@@ -788,14 +792,29 @@ pub fn queue_continuation(
                 .any(|e| e.file_name().to_string_lossy().starts_with("goal-"))
         })
         .unwrap_or(false);
-    if pending {
+    !pending && queue_entry(home, sid, "goal", card, prompt, spec)
+}
+
+pub fn queue_entry(
+    home: &Path,
+    sid: &str,
+    kind: &str,
+    card: &str,
+    prompt: &str,
+    spec: serde_json::Value,
+) -> bool {
+    if sid.is_empty() || sid.contains(['/', '\\']) || sid.contains("..") {
+        return false;
+    }
+    let dir = home.join("cron").join("inbox").join(sid);
+    if std::fs::create_dir_all(&dir).is_err() {
         return false;
     }
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let name = format!("goal-{nonce}-{}.json", std::process::id());
+    let name = format!("{kind}-{nonce}-{}.json", std::process::id());
     let tmp = dir.join(format!(".{name}.tmp"));
     let body = serde_json::json!({ "card": card, "prompt": prompt, "spec": spec });
     if std::fs::write(&tmp, body.to_string()).is_ok()

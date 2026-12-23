@@ -406,7 +406,7 @@ fn gate_tail(sid: &str) -> String {
         .collect()
 }
 
-fn kill_tree(pid: u64) {
+pub fn kill_tree(pid: u64) {
     #[cfg(unix)]
     {
         // Setsid children share `pid` as their process-group id, so a group
@@ -458,7 +458,7 @@ fn gate_clear(st: &mut Value) {
 /// `setsid` (Linux only — it doesn't exist on macOS/Windows) so the child is
 /// its own process-group leader and `kill_tree` can reap the whole tree.
 /// Elsewhere a bare `sh` (Git Bash on Windows) still runs the script.
-fn sh_cmd(script: &str) -> std::process::Command {
+pub fn sh_cmd(script: &str) -> std::process::Command {
     // setsid is a Linux (util-linux) tool — it does not exist on macOS or
     // Windows. There a bare `sh` (Git Bash on Windows) still runs the script;
     // kill_tree falls back to the descendant walk / taskkill /T.
