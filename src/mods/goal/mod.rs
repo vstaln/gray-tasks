@@ -138,6 +138,7 @@ pub struct Goal {
     pub claim_blocked: bool,
     pub session: String,
     pub paused: bool,
+    pub held: bool,
     pub stalls: u32,
     pub continuing: bool,
     pub waiting: String,
@@ -223,6 +224,7 @@ impl Goal {
         out.push_str(&format!("claim_blocked: {}\n", self.claim_blocked));
         out.push_str(&format!("session: {}\n", self.session));
         out.push_str(&format!("paused: {}\n", self.paused));
+        out.push_str(&format!("held: {}\n", self.held));
         out.push_str(&format!("stalls: {}\n", self.stalls));
         out.push_str(&format!("continuing: {}\n", self.continuing));
         out.push_str(&format!("waiting: {}\n", self.waiting));
@@ -323,6 +325,7 @@ impl Goal {
             claim_blocked: get("claim_blocked").trim() == "true",
             session: get("session"),
             paused: get("paused").trim() == "true",
+            held: get("held").trim() == "true",
             stalls: get("stalls").trim().parse().unwrap_or(0),
             continuing: get("continuing").trim() == "true",
             waiting: get("waiting"),
@@ -460,6 +463,7 @@ impl Store {
             claim_blocked: false,
             session: session.to_string(),
             paused: false,
+            held: false,
             stalls: 0,
             continuing: false,
             waiting: String::new(),
@@ -621,13 +625,17 @@ pub fn completion_nudge(store: &Store) -> Option<String> {
     ))
 }
 
+const TITLE_MAX: usize = 60;
+
 pub fn placeholder_title(desc: &str) -> String {
-    desc.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(60)
-        .collect()
+    let flat = desc.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= TITLE_MAX {
+        return flat;
+    }
+    let cut: String = flat.chars().take(TITLE_MAX).collect();
+    let whole = cut.rsplit_once(' ').map_or(cut.as_str(), |(head, _)| head);
+    let whole = whole.trim_end_matches([',', ';', ':', '.', '-']);
+    format!("{whole}\u{2026}")
 }
 
 pub const STALL_LIMIT: u32 = 3;
@@ -698,7 +706,7 @@ pub fn continuation(
     }
     let key = progress_key(&goal);
     let progressed = key != goal.seen;
-    if goal.paused && !progressed {
+    if goal.paused && (goal.held || !progressed) {
         return None;
     }
     if !goal.waiting.is_empty() {

@@ -42,7 +42,10 @@ pub fn args_for(argv: Vec<String>) -> Result<GoalArgs, clap::Error> {
         .first()
         .map(|a| a.starts_with('-') || VERBS.contains(&a.to_ascii_lowercase().as_str()))
         .unwrap_or(false);
-    if !argv.is_empty() && !verb {
+    let flagged = argv.iter().any(|a| a.starts_with('-'));
+    let prose = matches!(argv.first().map(String::as_str), Some("pause" | "resume"))
+        && argv.get(1).is_some_and(|a| !a.starts_with("g-") && !a.starts_with('-'));
+    if !argv.is_empty() && (!verb || prose) {
         return Ok(GoalArgs {
             command: Some(GoalCommand::New { desc: argv }),
         });
@@ -55,10 +58,11 @@ pub fn args_for(argv: Vec<String>) -> Result<GoalArgs, clap::Error> {
     match Argv::try_parse_from(std::iter::once("goal".to_string()).chain(argv.iter().cloned())) {
         Ok(a) => Ok(a.args),
         Err(e)
-            if matches!(
-                e.kind(),
-                ErrorKind::InvalidSubcommand | ErrorKind::UnknownArgument
-            ) =>
+            if !flagged
+                && matches!(
+                    e.kind(),
+                    ErrorKind::InvalidSubcommand | ErrorKind::UnknownArgument
+                ) =>
         {
             Ok(GoalArgs {
                 command: Some(GoalCommand::New { desc: argv }),
@@ -83,9 +87,9 @@ pub enum GoalCommand {
     /// Drop a goal (kept on disk, status=dropped)
     Drop { id: Option<String> },
     /// Stop auto-continuing the active goal
-    Pause,
+    Pause { id: Option<String> },
     /// Auto-continue the active goal in this session
-    Resume,
+    Resume { id: Option<String> },
     #[command(
         about = "Wait for something that will wake this session: no stall and no pause until the next input"
     )]
@@ -159,8 +163,8 @@ pub fn run_at(args: &GoalArgs, home: &Path, cwd: &Path, session: &str) -> anyhow
         Some(GoalCommand::Done { arg }) => done(&store, arg.as_deref()),
         Some(GoalCommand::Check { n, id }) => check_item(&store, *n, id.as_deref()),
         Some(GoalCommand::Drop { id }) => drop_goal(&store, id.as_deref()),
-        Some(GoalCommand::Pause) => pause(&store),
-        Some(GoalCommand::Resume) => resume(&store, session),
+        Some(GoalCommand::Pause { id }) => pause(&store, id.as_deref()),
+        Some(GoalCommand::Resume { id }) => resume(&store, id.as_deref(), session),
         Some(GoalCommand::Wait { reason }) => wait(&store, &reason.join(" ")),
         Some(GoalCommand::Audit { id }) => kickoff(&store, id.as_deref(), cwd, session),
         Some(GoalCommand::AuditRun { id, cwd: c }) => {
@@ -353,9 +357,20 @@ fn show(store: &Store, id: Option<&str>) -> anyhow::Result<Reply> {
     Ok(Reply::card(out, goal_card(&g, rows)))
 }
 
-fn pause(store: &Store) -> anyhow::Result<Reply> {
-    let mut g = store.active().context("no active goal")?;
-    store.update(&mut g, |g| g.paused = true)?;
+fn target(store: &Store, id: Option<&str>) -> anyhow::Result<crate::goal::Goal> {
+    let found = match id {
+        Some(id) => store.find(id).filter(|g| g.status == Status::Active),
+        None => store.active(),
+    };
+    found.context("no active goal")
+}
+
+pub fn pause(store: &Store, id: Option<&str>) -> anyhow::Result<Reply> {
+    let mut g = target(store, id)?;
+    store.update(&mut g, |g| {
+        g.paused = true;
+        g.held = true;
+    })?;
     Ok(note(
         &g,
         format!("goal {} paused \u{b7} /goal resume continues it\n", g.id),
@@ -379,6 +394,7 @@ fn wait(store: &Store, reason: &str) -> anyhow::Result<Reply> {
     store.update(&mut g, |g| {
         g.waiting = reason.clone();
         g.paused = false;
+        g.held = false;
         g.stalls = 0;
     })?;
     Ok(note(
@@ -390,10 +406,11 @@ fn wait(store: &Store, reason: &str) -> anyhow::Result<Reply> {
     ))
 }
 
-fn resume(store: &Store, session: &str) -> anyhow::Result<Reply> {
-    let mut g = store.active().context("no active goal")?;
+pub fn resume(store: &Store, id: Option<&str>, session: &str) -> anyhow::Result<Reply> {
+    let mut g = target(store, id)?;
     store.update(&mut g, |g| {
         g.paused = false;
+        g.held = false;
         g.stalls = 0;
         g.waiting = String::new();
         g.seen = String::new();
@@ -695,8 +712,8 @@ pub fn tool_call(
             return (list_reply(store, all).text, false);
         }
         "show" => return reply_result(show(store, sel_opt)),
-        "pause" => return reply_result(pause(store)),
-        "resume" => return reply_result(resume(store, session)),
+        "pause" => return reply_result(pause(store, None)),
+        "resume" => return reply_result(resume(store, None, session)),
         "wait" => {
             return reply_result(wait(
                 store,

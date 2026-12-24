@@ -142,6 +142,16 @@ fn findings(output: &str) -> Findings {
     found
 }
 
+pub fn gaps(store: &Store, id: &str) -> Vec<String> {
+    let log = crate::goal::goals_dir(&store.home).join(format!("{id}.audit.log"));
+    let found = findings(&std::fs::read_to_string(log).unwrap_or_default());
+    let items = found.items.iter();
+    let items = items.map(|(n, why)| format!("Step {n}: {why}"));
+    let user = found.needs_user.iter();
+    let user = user.map(|why| format!("Needs you: {why}"));
+    items.chain(found.gaps.iter().cloned()).chain(user).collect()
+}
+
 fn failed_rounds(goal: &Goal) -> usize {
     goal.audit_log
         .iter()
