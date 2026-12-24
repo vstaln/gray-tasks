@@ -9,6 +9,7 @@
 
 pub mod audit;
 pub mod cli;
+pub mod page;
 pub mod wire;
 
 use std::collections::BTreeMap;

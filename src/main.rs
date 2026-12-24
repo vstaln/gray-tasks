@@ -196,6 +196,7 @@ fn manifest(parts: &parts::Parts) -> Value {
         "hooks": hooks,
         "capabilities": capabilities,
         "widget": parts.on("loop"),
+        "pages": if parts.on("goal") { json!([goal::page::declared()]) } else { json!([]) },
         "parts": parts.manifest(PARTS),
     })
 }
@@ -547,6 +548,13 @@ fn sidecar(parts: &parts::Parts) -> std::io::Result<()> {
 
 fn part_cli(part: &str, args: &[String], parts: &parts::Parts) -> std::io::Result<()> {
     match part {
+        "goal" if args.first().is_some_and(|a| a == "page") => {
+            if let Err(e) = goal::page::run(&args[1..]) {
+                eprintln!("{e:#}");
+                std::process::exit(1);
+            }
+            Ok(())
+        }
         "goal" => {
             match goal::cli::args_for(args.to_vec()) {
                 Ok(parsed) => match goal::cli::run(&parsed) {
