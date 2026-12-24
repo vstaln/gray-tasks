@@ -27,12 +27,27 @@ fn command_run(home: &Path, params: &serde_json::Value) -> serde_json::Value {
         })
         .unwrap_or_default();
     let cwd = session_cwd(params);
-    match cli::args_for(argv) {
-        Ok(args) => match cli::run_at(&args, home, &cwd, session_id(params)) {
+    match cli::args_for(argv.clone()) {
+        Ok(mut args) => match {
+            verbatim(&mut args, &argv, params["raw"].as_str()); cli::run_at(&args, home, &cwd, session_id(params))
+        } {
             Ok(reply) => reply.to_wire(),
             Err(e) => serde_json::json!({ "text": format!("goal: {e:#}") }),
         },
         Err(e) => serde_json::json!({ "text": e.to_string() }),
+    }
+}
+
+fn verbatim(args: &mut cli::GoalArgs, argv: &[String], raw: Option<&str>) {
+    let (Some(cli::GoalCommand::New { desc }), Some(raw)) = (&mut args.command, raw) else {
+        return;
+    };
+    let mut text = raw.trim();
+    if argv.first().is_some_and(|a| a.eq_ignore_ascii_case("new")) {
+        text = text.get(3..).unwrap_or_default().trim_start();
+    }
+    if !text.is_empty() {
+        *desc = vec![text.to_string()];
     }
 }
 

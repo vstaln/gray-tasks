@@ -275,6 +275,13 @@ impl Goal {
         let mut items = Vec::new();
         let mut audit_log = Vec::new();
         let mut section = "";
+        if let Some(start) = body.find("# Goal\n")
+            && let Some(end) = body.rfind("\n## Checklist")
+            && start < end
+        {
+            desc = body[start + "# Goal\n".len()..end].to_string();
+            body = &body[end..];
+        }
         for line in body.lines() {
             let t = line.trim_end();
             if t.starts_with("# ") || t.starts_with("## ") {
@@ -628,14 +635,39 @@ pub fn completion_nudge(store: &Store) -> Option<String> {
 const TITLE_MAX: usize = 60;
 
 pub fn placeholder_title(desc: &str) -> String {
-    let flat = desc.split_whitespace().collect::<Vec<_>>().join(" ");
-    if flat.chars().count() <= TITLE_MAX {
-        return flat;
+    let line = desc
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or_default();
+    let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    let sentence = line
+        .match_indices([' '])
+        .map(|(i, _)| &line[..i])
+        .find(|s| s.ends_with(['.', '!', '?']) && paired(s))
+        .unwrap_or(&line);
+    if sentence.chars().count() <= TITLE_MAX {
+        return sentence.trim_end_matches('.').to_string();
     }
-    let cut: String = flat.chars().take(TITLE_MAX).collect();
-    let whole = cut.rsplit_once(' ').map_or(cut.as_str(), |(head, _)| head);
-    let whole = whole.trim_end_matches([',', ';', ':', '.', '-']);
+    let cut: String = sentence.chars().take(TITLE_MAX).collect();
+    let mut whole = cut.rsplit_once(' ').map_or(cut.as_str(), |(head, _)| head);
+    while !paired(whole)
+        && let Some(open) = whole.rfind(['"', '`', '\u{201c}'])
+    {
+        whole = if open == 0 {
+            &whole[whole.chars().next().map_or(0, char::len_utf8)..]
+        } else {
+            &whole[..open]
+        };
+    }
+    let whole = whole.trim_end_matches([' ', ',', ';', ':', '.', '-']);
     format!("{whole}\u{2026}")
+}
+
+fn paired(text: &str) -> bool {
+    text.matches('"').count() % 2 == 0
+        && text.matches('`').count() % 2 == 0
+        && text.matches('\u{201c}').count() == text.matches('\u{201d}').count()
 }
 
 pub const STALL_LIMIT: u32 = 3;
