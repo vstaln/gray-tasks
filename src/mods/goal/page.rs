@@ -202,7 +202,7 @@ fn show(store: &Store, goal: &Goal) -> Value {
         "chat": goal.session,
         "actions": actions,
         "sections": [
-            {"title": "Description", "text": goal.desc},
+            {"title": "Description", "text": goal.desc.replace('\n', "  \n")},
             {
                 "title": "Steps",
                 "rows": steps(goal, kept),
