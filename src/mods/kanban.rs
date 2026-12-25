@@ -140,6 +140,19 @@ fn valid_col(col: &str) -> bool {
     COLS.contains(&col)
 }
 
+fn column_mut<'a>(b: &'a mut Value, col: &str) -> Result<&'a mut Vec<Value>, String> {
+    b.as_object_mut()
+        .map(|b| b.entry("cols").or_insert_with(|| json!({})))
+        .and_then(Value::as_object_mut)
+        .ok_or("this board's \"cols\" is not an object — nothing was changed, fix the board file by hand")?
+        .entry(col)
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .ok_or_else(|| {
+            format!("column '{col}' on this board is not a list of cards — nothing was changed, fix the board file by hand")
+        })
+}
+
 // ---------- rendering -------------------------------------------------------
 
 fn truncate(s: &str, width: usize) -> String {
@@ -270,8 +283,8 @@ fn act_add(cwd: &str, board: &str, args: &Value) -> Result<String, String> {
     {
         card["note"] = json!(note);
     }
+    column_mut(&mut b, col)?.push(card);
     b["next"] = json!(next + 1);
-    b["cols"][col].as_array_mut().unwrap().push(card);
     save_board(cwd, board, &b)?;
     Ok(format!("added {id} to {col}: {title}"))
 }
@@ -304,9 +317,8 @@ fn act_move(cwd: &str, board: &str, args: &Value, target: Option<&str>) -> Resul
     if src == col {
         return Ok(format!("{id} is already in {col}"));
     }
-    let card = b["cols"][src][pos].clone();
-    b["cols"][src].as_array_mut().unwrap().remove(pos);
-    b["cols"][&col].as_array_mut().unwrap().push(card.clone());
+    let card = column_mut(&mut b, src)?.remove(pos);
+    column_mut(&mut b, &col)?.push(card.clone());
     save_board(cwd, board, &b)?;
     let title = card.get("title").and_then(Value::as_str).unwrap_or("");
     Ok(format!("moved {id} {src} → {col}: {title}"))
@@ -320,8 +332,7 @@ fn act_rm(cwd: &str, board: &str, args: &Value) -> Result<String, String> {
     {
         let mut b = load_board(cwd, board)?;
         let (src, pos) = locate_card(&b, id)?;
-        let card = b["cols"][src][pos].clone();
-        b["cols"][src].as_array_mut().unwrap().remove(pos);
+        let card = column_mut(&mut b, src)?.remove(pos);
         save_board(cwd, board, &b)?;
         let title = card.get("title").and_then(Value::as_str).unwrap_or("");
         return Ok(format!("removed {id}: {title}"));
