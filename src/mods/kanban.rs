@@ -14,6 +14,7 @@
 //! falls back to the board render.
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
@@ -129,11 +130,15 @@ fn load_board(cwd: &str, board: &str) -> Result<Value, String> {
 
 fn save_board(cwd: &str, board: &str, data: &Value) -> Result<(), String> {
     let path = board_path(cwd, board)?;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
-    std::fs::write(&path, serde_json::to_string_pretty(data).unwrap())
-        .map_err(|e| format!("couldn't write board: {e}"))
+    let dir = boards_dir(cwd);
+    let write = || -> std::io::Result<()> {
+        std::fs::create_dir_all(&dir)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
+        tmp.write_all(serde_json::to_string_pretty(data)?.as_bytes())?;
+        tmp.persist(&path)?;
+        Ok(())
+    };
+    write().map_err(|e| format!("couldn't write board: {e}"))
 }
 
 fn valid_col(col: &str) -> bool {
