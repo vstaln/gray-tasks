@@ -9,6 +9,7 @@
 
 pub mod audit;
 pub mod cli;
+pub mod page;
 pub mod wire;
 
 use std::collections::BTreeMap;
@@ -33,6 +34,10 @@ pub const COMPLETION: &[(&str, &str)] = &[
     ("drop", "drop a goal, keeping it on disk"),
     ("pause", "stop auto-continuing the active goal"),
     ("resume", "auto-continue the active goal in this session"),
+    (
+        "wait",
+        "wait for something that will wake this session: no stall, no pause",
+    ),
     ("audit", "run the independent completion auditor"),
 ];
 
@@ -133,8 +138,10 @@ pub struct Goal {
     pub claim_blocked: bool,
     pub session: String,
     pub paused: bool,
+    pub held: bool,
     pub stalls: u32,
     pub continuing: bool,
+    pub waiting: String,
     pub seen: String,
     /// Session cwd captured at creation (fallback audit cwd).
     pub cwd: String,
@@ -197,6 +204,9 @@ impl Goal {
         if !self.title.is_empty() {
             s.push_str(&format!(" — {}", self.title));
         }
+        if !self.waiting.is_empty() {
+            s.push_str(&format!(" · waiting on {}", self.waiting));
+        }
         if self.audit != Audit::None {
             s.push_str(&format!(" · audit: {}", self.audit.as_str()));
         }
@@ -214,8 +224,10 @@ impl Goal {
         out.push_str(&format!("claim_blocked: {}\n", self.claim_blocked));
         out.push_str(&format!("session: {}\n", self.session));
         out.push_str(&format!("paused: {}\n", self.paused));
+        out.push_str(&format!("held: {}\n", self.held));
         out.push_str(&format!("stalls: {}\n", self.stalls));
         out.push_str(&format!("continuing: {}\n", self.continuing));
+        out.push_str(&format!("waiting: {}\n", self.waiting));
         out.push_str(&format!("seen: {}\n", self.seen));
         out.push_str(&format!("cwd: {}\n", self.cwd));
         out.push_str(&format!("created: {}\n", self.created));
@@ -263,6 +275,13 @@ impl Goal {
         let mut items = Vec::new();
         let mut audit_log = Vec::new();
         let mut section = "";
+        if let Some(start) = body.find("# Goal\n")
+            && let Some(end) = body.rfind("\n## Checklist")
+            && start < end
+        {
+            desc = body[start + "# Goal\n".len()..end].to_string();
+            body = &body[end..];
+        }
         for line in body.lines() {
             let t = line.trim_end();
             if t.starts_with("# ") || t.starts_with("## ") {
@@ -313,8 +332,10 @@ impl Goal {
             claim_blocked: get("claim_blocked").trim() == "true",
             session: get("session"),
             paused: get("paused").trim() == "true",
+            held: get("held").trim() == "true",
             stalls: get("stalls").trim().parse().unwrap_or(0),
             continuing: get("continuing").trim() == "true",
+            waiting: get("waiting"),
             seen: get("seen"),
             cwd: get("cwd"),
             created: get("created"),
@@ -449,8 +470,10 @@ impl Store {
             claim_blocked: false,
             session: session.to_string(),
             paused: false,
+            held: false,
             stalls: 0,
             continuing: false,
+            waiting: String::new(),
             seen: String::new(),
             cwd: cwd.to_string_lossy().into_owned(),
             created: now.clone(),
@@ -492,16 +515,21 @@ pub fn tool_definition() -> serde_json::Value {
         "name": TOOL_NAME,
         "label": "Goal",
         "preview": "\u{b7} {action|verb}",
-        "description": "Read and update the persistent goal's ordered checklist, and claim completion. \
-            Actions: `status` (active goal summary), `set_items` (replace the whole checklist — pass `items`), \
-            `add_item` (append — pass `item`), `set_title` (rename the goal — pass `title`, a short phrase), `check_item` / `uncheck_item` (toggle — pass `n`, the 1-based item number), \
-            `complete` (claim the goal done; refused while items stay open — an independent auditor, /goal audit, does the grading).",
+        "description": "Read, create, and manage persistent goals and their ordered checklists. \
+            Actions: `status` (active goal summary), `new` (start a goal — pass `title`, optionally `items`), \
+            `list` (list goals; pass `all: true` to include finished and dropped), `show` (full goal doc; optional `goal_id`), \
+            `set_items` (replace the whole checklist — pass `items`), `add_item` (append — pass `item`), \
+            `set_title` (rename the goal — pass `title`, a short phrase), `check_item` / `uncheck_item` (toggle — pass `n`, the 1-based item number), \
+            `pause` (stop auto-continuing the active goal), `resume` (clear pause and reset stalls to resume auto-continuing), \
+            `wait` (wait for something that will wake this session, such as a subagent report, a background job or a scheduled check — pass `reason`; nothing is queued and nothing stalls until the next input), \
+            `drop` (drop a goal, keeping it on disk; optional `goal_id`), \
+            `complete` (claim the goal done; refused while items stay open; an independent checker then audits the result and its verdict arrives as a message, so end your turn).",
         "parameters": {
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["status", "set_title", "set_items", "add_item", "check_item", "uncheck_item", "complete"],
+                    "enum": ["status", "new", "list", "show", "set_title", "set_items", "add_item", "check_item", "uncheck_item", "pause", "resume", "wait", "drop", "complete"],
                     "description": "Default: status."
                 },
                 "goal_id": {
@@ -511,11 +539,13 @@ pub fn tool_definition() -> serde_json::Value {
                 "items": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "set_items: the full ordered checklist."
+                    "description": "set_items / new: the ordered checklist."
                 },
-                "title": {"type": "string", "description": "set_title: the new goal title, under 8 words."},
+                "title": {"type": "string", "description": "set_title: the new goal title, under 8 words; new: the goal title or description."},
                 "item": {"type": "string", "description": "add_item: text of the item to append."},
-                "n": {"type": "integer", "description": "check_item/uncheck_item: 1-based item number."}
+                "n": {"type": "integer", "description": "check_item/uncheck_item: 1-based item number."},
+                "all": {"type": "boolean", "description": "list: include finished and dropped goals."},
+                "reason": {"type": "string", "description": "wait: what the goal is waiting on, a short phrase."}
             }
         }
     })
@@ -531,7 +561,7 @@ pub fn manifest_goal() -> serde_json::Value {
         "sidecar_args": ["sidecar"],
         "tools": [tool_definition()],
         "commands": COMMANDS,
-        "turn_local": {"/goal": ["", "show", "list", "pause", "resume"]},
+        "turn_local": {"/goal": ["", "show", "list", "pause", "resume", "wait"]},
         "command_descriptions": {"/goal": "track a goal checklist and claim it done"},
         "hooks": ["prompt/context", "agent/before_start", "input/submit", "turn_end"],
         "description": "persistent goal checklists that survive sessions",
@@ -546,7 +576,7 @@ pub fn manifest_goal() -> serde_json::Value {
 /// which verbs drive them. Kept to two lines — state rides below it.
 pub const GOAL_POLICY: &str = "Goals: persistent task goals live in ~/.gray/goals and survive sessions. \
     Record checklist progress with the `goal` tool and claim completion through it — \
-    completion is never self-graded: `/goal audit` runs an independent check. \
+    completion is never self-graded: action=complete starts an independent check. \
     The session that owns the active goal keeps taking turns toward it until the goal is complete, dropped or paused. \
     `/goal <desc>` starts a goal; also `list`, `show`, `done`, `drop`, `pause`, `resume`.";
 
@@ -602,18 +632,51 @@ pub fn completion_nudge(store: &Store) -> Option<String> {
     ))
 }
 
+const TITLE_MAX: usize = 60;
+
 pub fn placeholder_title(desc: &str) -> String {
-    desc.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(60)
-        .collect()
+    let line = desc
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or_default();
+    let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    let sentence = line
+        .match_indices([' '])
+        .map(|(i, _)| &line[..i])
+        .find(|s| s.ends_with(['.', '!', '?']) && paired(s))
+        .unwrap_or(&line);
+    if sentence.chars().count() <= TITLE_MAX {
+        return sentence.trim_end_matches('.').to_string();
+    }
+    let cut: String = sentence.chars().take(TITLE_MAX).collect();
+    let mut whole = cut.rsplit_once(' ').map_or(cut.as_str(), |(head, _)| head);
+    while !paired(whole)
+        && let Some(open) = whole.rfind(['"', '`', '\u{201c}'])
+    {
+        whole = if open == 0 {
+            &whole[whole.chars().next().map_or(0, char::len_utf8)..]
+        } else {
+            &whole[..open]
+        };
+    }
+    let whole = whole.trim_end_matches([' ', ',', ';', ':', '.', '-']);
+    format!("{whole}\u{2026}")
+}
+
+fn paired(text: &str) -> bool {
+    text.matches('"').count().is_multiple_of(2)
+        && text.matches('`').count().is_multiple_of(2)
+        && text.matches('\u{201c}').count() == text.matches('\u{201d}').count()
 }
 
 pub const STALL_LIMIT: u32 = 3;
 
-const AUTOMATED_PREFIXES: [&str; 4] = [
+pub const AUDIT_LEAD: &str = "Goal audit for";
+
+const AUTOMATED_PREFIXES: [&str; 6] = [
+    AUDIT_LEAD,
+    "<monitor-event",
     "\u{21b3} from ",
     "[Background task notification]",
     "Subagent finished",
@@ -638,13 +701,17 @@ pub fn note_input(store: &Store, params: &serde_json::Value) {
     let continuing = text.contains(&continuation_lead(&goal.id));
     let automated = AUTOMATED_PREFIXES.iter().any(|p| text.starts_with(p));
     let reset = !continuing && !automated && goal.stalls > 0;
-    if continuing == goal.continuing && !reset {
+    let woken = !continuing && !goal.waiting.is_empty();
+    if continuing == goal.continuing && !reset && !woken {
         return;
     }
     let _ = store.update(&mut goal, |g| {
         g.continuing = continuing;
         if reset {
             g.stalls = 0;
+        }
+        if woken {
+            g.waiting = String::new();
         }
     });
 }
@@ -671,7 +738,15 @@ pub fn continuation(
     }
     let key = progress_key(&goal);
     let progressed = key != goal.seen;
-    if goal.paused && !progressed {
+    if goal.paused && (goal.held || !progressed) {
+        return None;
+    }
+    if !goal.waiting.is_empty() {
+        let _ = store.update(&mut goal, |g| {
+            g.seen = key;
+            g.stalls = 0;
+            g.continuing = false;
+        });
         return None;
     }
     let stalls = if progressed {
@@ -714,7 +789,9 @@ pub fn continuation(
          (files, command output, the running program). Treat uncertainty as not done. \
          Do not shrink or redefine the objective. Call action=complete only when every item is verifiably done. \
          If you are blocked on a decision only the user can make, ask with request_user_input. \
-         After {limit} turns in a row with no checklist progress, the goal pauses until the user runs /goal resume.",
+         If everything left depends on something that will wake this session later (a subagent report, a background job or a scheduled check), \
+         call the goal tool with action=wait and a `reason` instead of spending turns on it. \
+         After {limit} turns in a row with no checklist progress, the goal pauses until you (action=resume) or the user (/goal resume) resumes it.",
         lead = continuation_lead(&goal.id),
         desc = goal.desc,
         limit = STALL_LIMIT,
@@ -756,14 +833,29 @@ pub fn queue_continuation(
                 .any(|e| e.file_name().to_string_lossy().starts_with("goal-"))
         })
         .unwrap_or(false);
-    if pending {
+    !pending && queue_entry(home, sid, "goal", card, prompt, spec)
+}
+
+pub fn queue_entry(
+    home: &Path,
+    sid: &str,
+    kind: &str,
+    card: &str,
+    prompt: &str,
+    spec: serde_json::Value,
+) -> bool {
+    if sid.is_empty() || sid.contains(['/', '\\']) || sid.contains("..") {
+        return false;
+    }
+    let dir = home.join("cron").join("inbox").join(sid);
+    if std::fs::create_dir_all(&dir).is_err() {
         return false;
     }
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let name = format!("goal-{nonce}-{}.json", std::process::id());
+    let name = format!("{kind}-{nonce}-{}.json", std::process::id());
     let tmp = dir.join(format!(".{name}.tmp"));
     let body = serde_json::json!({ "card": card, "prompt": prompt, "spec": spec });
     if std::fs::write(&tmp, body.to_string()).is_ok()
@@ -782,10 +874,13 @@ pub fn footer_status(store: &Store, sid: &str) -> String {
     if sid.is_empty() || goal.session != sid {
         return String::new();
     }
+    let (done, total) = goal.progress();
     if goal.paused {
         return "\u{25ce} goal paused".to_string();
     }
-    let (done, total) = goal.progress();
+    if !goal.waiting.is_empty() {
+        return format!("\u{25ce} goal waiting \u{b7} {done}/{total}");
+    }
     format!("\u{25ce} pursuing goal \u{b7} {done}/{total}")
 }
 

@@ -27,12 +27,28 @@ fn command_run(home: &Path, params: &serde_json::Value) -> serde_json::Value {
         })
         .unwrap_or_default();
     let cwd = session_cwd(params);
-    match cli::args_for(argv) {
-        Ok(args) => match cli::run_at(&args, home, &cwd, session_id(params)) {
-            Ok(reply) => reply.to_wire(),
-            Err(e) => serde_json::json!({ "text": format!("goal: {e:#}") }),
-        },
+    match cli::args_for(argv.clone()) {
+        Ok(mut args) => {
+            verbatim(&mut args, &argv, params["raw"].as_str());
+            match cli::run_at(&args, home, &cwd, session_id(params)) {
+                Ok(reply) => reply.to_wire(),
+                Err(e) => serde_json::json!({ "text": format!("goal: {e:#}") }),
+            }
+        }
         Err(e) => serde_json::json!({ "text": e.to_string() }),
+    }
+}
+
+fn verbatim(args: &mut cli::GoalArgs, argv: &[String], raw: Option<&str>) {
+    let (Some(cli::GoalCommand::New { desc }), Some(raw)) = (&mut args.command, raw) else {
+        return;
+    };
+    let mut text = raw.trim();
+    if argv.first().is_some_and(|a| a.eq_ignore_ascii_case("new")) {
+        text = text.get(3..).unwrap_or_default().trim_start();
+    }
+    if !text.is_empty() {
+        *desc = vec![text.to_string()];
     }
 }
 
@@ -57,8 +73,16 @@ fn tool_call(home: &Path, params: &serde_json::Value) -> serde_json::Value {
             return serde_json::json!({ "content": format!("goal: {e:#}"), "is_error": true });
         }
     };
-    let _ = cwd;
-    let (content, is_error) = cli::tool_call(&store, &args, session_id(params));
+    let (mut content, is_error) = cli::tool_call(&store, &args, &cwd, session_id(params));
+    if args["action"] == "complete"
+        && !is_error
+        && let Some(goal) = store.resolve(args["goal_id"].as_str().unwrap_or(""))
+    {
+        content = match crate::goal::audit::kickoff(&store, &goal, &cwd, session_id(params)) {
+            Ok(started) => format!("complete claimed \u{b7} {started} End your turn."),
+            Err(e) => format!("complete \u{b7} the audit did not start: {e:#}"),
+        };
+    }
     serde_json::json!({ "content": content, "is_error": is_error })
 }
 

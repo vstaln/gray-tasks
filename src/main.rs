@@ -24,6 +24,8 @@ mod kanban;
 #[allow(dead_code)]
 #[path = "mods/loop.rs"]
 mod r#loop;
+#[path = "mods/monitor.rs"]
+mod monitor;
 #[allow(dead_code)]
 #[path = "mods/plan.rs"]
 mod plan;
@@ -57,6 +59,11 @@ const PARTS: &[parts::Part] = &[
         name: "loop",
         default: true,
         description: "scheduled and self-paced /loop iterations until a goal is done",
+    },
+    parts::Part {
+        name: "monitor",
+        default: true,
+        description: "wakes the session on each line a background command prints",
     },
     parts::Part {
         name: "gsd",
@@ -149,11 +156,12 @@ fn manifest(parts: &parts::Parts) -> Value {
     let mut capabilities: Vec<Value> = Vec::new();
     let mut descriptions = serde_json::Map::new();
     let mut turn_local = serde_json::Map::new();
-    let enabled: [(&str, Value); 8] = [
+    let enabled: [(&str, Value); 9] = [
         ("todo", todo::manifest_todo()),
         ("kanban", kanban::manifest_kanban()),
         ("goal", goal::manifest_goal()),
         ("loop", r#loop::manifest_loop()),
+        ("monitor", monitor::manifest_monitor()),
         ("gsd", gsd::manifest_gsd()),
         ("workflows", workflows::manifest_workflows()),
         ("plan", plan::manifest_plan()),
@@ -188,6 +196,7 @@ fn manifest(parts: &parts::Parts) -> Value {
         "hooks": hooks,
         "capabilities": capabilities,
         "widget": parts.on("loop"),
+        "pages": if parts.on("goal") { json!([goal::page::declared()]) } else { json!([]) },
         "parts": parts.manifest(PARTS),
     })
 }
@@ -198,6 +207,7 @@ enum Owner {
     Kanban,
     Goal,
     Loop,
+    Monitor,
     Gsd,
     Workflows,
     Plan,
@@ -211,6 +221,7 @@ impl Owner {
             Owner::Kanban => "kanban",
             Owner::Goal => "goal",
             Owner::Loop => "loop",
+            Owner::Monitor => "monitor",
             Owner::Gsd => "gsd",
             Owner::Workflows => "workflows",
             Owner::Plan => "plan",
@@ -225,6 +236,7 @@ fn tool_owner(name: &str) -> Option<Owner> {
         "kanban" => Some(Owner::Kanban),
         goal::TOOL_NAME => Some(Owner::Goal),
         "loop_done" | "loop_wakeup" | "loop_task" | "loop_learn" => Some(Owner::Loop),
+        "monitor" => Some(Owner::Monitor),
         "gsd_task" => Some(Owner::Gsd),
         _ => None,
     }
@@ -236,6 +248,7 @@ fn command_owner(name: &str) -> Option<Owner> {
         "/kanban" => Some(Owner::Kanban),
         "/goal" => Some(Owner::Goal),
         "/loop" => Some(Owner::Loop),
+        "/monitor" => Some(Owner::Monitor),
         "/gsd" => Some(Owner::Gsd),
         "/workflow" | "/workflows" | "workflows" | "/deep-research" => Some(Owner::Workflows),
         "/plan" => Some(Owner::Plan),
@@ -273,6 +286,7 @@ fn dispatch(owner: Owner, req: &Value, ask: &mut Ask, link: &r#loop::HostLink) -
         Owner::Kanban => kanban::handle_kanban(req, ask).0,
         Owner::Goal => goal::wire::handle_goal(req).0,
         Owner::Loop => r#loop::handle_loop(req, Some(link)).0,
+        Owner::Monitor => monitor::handle_monitor(req, link),
         Owner::Gsd => gsd::handle_gsd(req).0,
         Owner::Plan => plan::handle_plan(req).0,
         Owner::Workflows => workflows::handle_workflows(req),
@@ -281,7 +295,7 @@ fn dispatch(owner: Owner, req: &Value, ask: &mut Ask, link: &r#loop::HostLink) -
 }
 
 fn tasks_command(parts: &parts::Parts) -> String {
-    let rows: [(&str, &str); 8] = [
+    let rows: [(&str, &str); 9] = [
         ("todo", "/todos    per-project todo list (tool: todo)"),
         (
             "kanban",
@@ -295,6 +309,10 @@ fn tasks_command(parts: &parts::Parts) -> String {
             "loop",
             "/loop     scheduled and self-paced loops (loop_* tools)",
         ),
+        (
+            "monitor",
+            "/monitor  wake the session on a command's output (tool: monitor)",
+        ),
         ("gsd", "/gsd      spec, plan, tasks loop (tool: gsd_task)"),
         (
             "workflows",
@@ -307,7 +325,7 @@ fn tasks_command(parts: &parts::Parts) -> String {
         ),
     ];
     let mut out = format!(
-        "gray-tasks {} — one sidecar, eight parts:",
+        "gray-tasks {} — one sidecar, nine parts:",
         env!("CARGO_PKG_VERSION")
     );
     for (name, row) in rows {
@@ -401,6 +419,7 @@ fn handle_inner(
             joined(texts)
         }
         "agent/before_start" => {
+            monitor::stop_others(params["session"]["id"].as_str().unwrap_or(""));
             let mut texts = Vec::new();
             if parts.on("goal") {
                 collect_text(&mut texts, goal::wire::handle_goal(req).0);
@@ -527,11 +546,19 @@ fn sidecar(parts: &parts::Parts) -> std::io::Result<()> {
             break;
         }
     }
+    monitor::shutdown();
     Ok(())
 }
 
 fn part_cli(part: &str, args: &[String], parts: &parts::Parts) -> std::io::Result<()> {
     match part {
+        "goal" if args.first().is_some_and(|a| a == "page") => {
+            if let Err(e) = goal::page::run(&args[1..]) {
+                eprintln!("{e:#}");
+                std::process::exit(1);
+            }
+            Ok(())
+        }
         "goal" => {
             match goal::cli::args_for(args.to_vec()) {
                 Ok(parsed) => match goal::cli::run(&parsed) {
