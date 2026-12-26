@@ -44,7 +44,9 @@ pub fn args_for(argv: Vec<String>) -> Result<GoalArgs, clap::Error> {
         .unwrap_or(false);
     let flagged = argv.iter().any(|a| a.starts_with('-'));
     let prose = matches!(argv.first().map(String::as_str), Some("pause" | "resume"))
-        && argv.get(1).is_some_and(|a| !a.starts_with("g-") && !a.starts_with('-'));
+        && argv
+            .get(1)
+            .is_some_and(|a| !a.starts_with("g-") && !a.starts_with('-'));
     if !argv.is_empty() && (!verb || prose) {
         return Ok(GoalArgs {
             command: Some(GoalCommand::New { desc: argv }),

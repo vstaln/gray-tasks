@@ -665,8 +665,8 @@ pub fn placeholder_title(desc: &str) -> String {
 }
 
 fn paired(text: &str) -> bool {
-    text.matches('"').count() % 2 == 0
-        && text.matches('`').count() % 2 == 0
+    text.matches('"').count().is_multiple_of(2)
+        && text.matches('`').count().is_multiple_of(2)
         && text.matches('\u{201c}').count() == text.matches('\u{201d}').count()
 }
 

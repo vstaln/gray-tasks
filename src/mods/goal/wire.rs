@@ -28,12 +28,13 @@ fn command_run(home: &Path, params: &serde_json::Value) -> serde_json::Value {
         .unwrap_or_default();
     let cwd = session_cwd(params);
     match cli::args_for(argv.clone()) {
-        Ok(mut args) => match {
-            verbatim(&mut args, &argv, params["raw"].as_str()); cli::run_at(&args, home, &cwd, session_id(params))
-        } {
-            Ok(reply) => reply.to_wire(),
-            Err(e) => serde_json::json!({ "text": format!("goal: {e:#}") }),
-        },
+        Ok(mut args) => {
+            verbatim(&mut args, &argv, params["raw"].as_str());
+            match cli::run_at(&args, home, &cwd, session_id(params)) {
+                Ok(reply) => reply.to_wire(),
+                Err(e) => serde_json::json!({ "text": format!("goal: {e:#}") }),
+            }
+        }
         Err(e) => serde_json::json!({ "text": e.to_string() }),
     }
 }

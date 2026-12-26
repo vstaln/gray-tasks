@@ -166,7 +166,9 @@ fn check_said(store: &Store, goal: &Goal) -> Vec<Value> {
         Audit::Error => {
             let last = goal.audit_log.last().and_then(|l| l.split_once('\u{2014}'));
             let why = last.map_or("", |(_, why)| why.trim());
-            vec![line(format!("The check could not run. {why}").trim().into())]
+            vec![line(
+                format!("The check could not run. {why}").trim().into(),
+            )]
         }
     }
 }
@@ -324,11 +326,7 @@ pub fn run(argv: &[String]) -> anyhow::Result<()> {
             let (at, text) = (step(&find(&store, id)?, n)?, line(text)?);
             change(&store, id, |g| g.items[at].text = text)?;
         }
-        [
-            verb @ ("tick" | "untick" | "remove" | "up" | "down"),
-            id,
-            n,
-        ] => {
+        [verb @ ("tick" | "untick" | "remove" | "up" | "down"), id, n] => {
             let goal = find(&store, id)?;
             let at = step(&goal, n)?;
             let last = goal.items.len() - 1;
