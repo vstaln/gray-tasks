@@ -29,7 +29,8 @@ fn command_run(home: &Path, params: &serde_json::Value) -> serde_json::Value {
     let cwd = session_cwd(params);
     match cli::args_for(argv.clone()) {
         Ok(mut args) => match {
-            verbatim(&mut args, &argv, params["raw"].as_str()); cli::run_at(&args, home, &cwd, session_id(params))
+            verbatim(&mut args, &argv, params["raw"].as_str());
+            cli::run_at(&args, home, &cwd, session_id(params))
         } {
             Ok(reply) => reply.to_wire(),
             Err(e) => serde_json::json!({ "text": format!("goal: {e:#}") }),
@@ -75,7 +76,8 @@ fn tool_call(home: &Path, params: &serde_json::Value) -> serde_json::Value {
     let (mut content, is_error) = cli::tool_call(&store, &args, &cwd, session_id(params));
     if args["action"] == "complete"
         && !is_error
-        && let Some(goal) = store.resolve(args["goal_id"].as_str().unwrap_or(""))
+        && let Some(goal) =
+            store.resolve(args["goal_id"].as_str().unwrap_or(""), session_id(params))
     {
         content = match crate::goal::audit::kickoff(&store, &goal, &cwd, session_id(params)) {
             Ok(started) => format!("complete claimed \u{b7} {started} End your turn."),
@@ -130,11 +132,13 @@ pub fn handle_goal(req: &serde_json::Value) -> (Option<serde_json::Value>, bool)
     let result = match method {
         "plugin/manifest" => crate::goal::manifest_goal(),
         "prompt/context" => match Store::new(&home) {
-            Ok(store) => serde_json::json!({ "text": crate::goal::served_text(&store) }),
+            Ok(store) => {
+                serde_json::json!({ "text": crate::goal::served_text(&store, session_id(&params)) })
+            }
             Err(_) => serde_json::json!({}),
         },
         "agent/before_start" => match Store::new(&home) {
-            Ok(store) => match crate::goal::completion_nudge(&store) {
+            Ok(store) => match crate::goal::completion_nudge(&store, session_id(&params)) {
                 Some(text) => serde_json::json!({ "text": text }),
                 None => serde_json::json!({}),
             },

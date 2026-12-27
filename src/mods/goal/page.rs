@@ -9,11 +9,20 @@ pub fn declared() -> Value {
         "id": "goals",
         "title": "Goals",
         "description": "Goals Gray keeps working on until they are done",
-        "icon": "chart",
+        "icon": "target",
         "argv": ["goal", "page"],
         "command": "/goal",
         "chat": ["goal", "page", "chat"],
         "key": "goal",
+    })
+}
+
+pub fn action() -> Value {
+    json!({
+        "id": "goal",
+        "title": "Set a goal",
+        "place": "command",
+        "argv": ["goal", "page", "start"],
     })
 }
 
@@ -166,7 +175,9 @@ fn check_said(store: &Store, goal: &Goal) -> Vec<Value> {
         Audit::Error => {
             let last = goal.audit_log.last().and_then(|l| l.split_once('\u{2014}'));
             let why = last.map_or("", |(_, why)| why.trim());
-            vec![line(format!("The check could not run. {why}").trim().into())]
+            vec![line(
+                format!("The check could not run. {why}").trim().into(),
+            )]
         }
     }
 }
@@ -232,7 +243,7 @@ fn chat(store: &Store, session: &str) -> Value {
     actions.push(json!({"label": "Open goal", "page": words(&goal, "show")}));
     let (done, total) = goal.progress();
     let mut strip = json!({
-        "icon": "chart",
+        "icon": "target",
         "title": title(&goal),
         "count": count(&goal),
         "step": step,
@@ -284,6 +295,7 @@ pub fn run(argv: &[String]) -> anyhow::Result<()> {
     let words: Vec<&str> = argv.iter().map(String::as_str).collect();
     match words[..] {
         [] => println!("{}", list(&store)),
+        ["start"] => println!("/goal"),
         ["show", id] => println!("{}", show(&store, &find(&store, id)?)),
         ["chat"] => {
             let session = std::env::var("GRAY_SESSION_ID").unwrap_or_default();
@@ -294,7 +306,7 @@ pub fn run(argv: &[String]) -> anyhow::Result<()> {
             store.update(&mut goal, |g| g.status = Status::Dropped)?;
         }
         ["pause", id] => {
-            cli::pause(&store, Some(id))?;
+            cli::pause(&store, Some(id), "")?;
         }
         ["resume", id] => {
             cli::resume(&store, Some(id), "")?;
@@ -324,11 +336,7 @@ pub fn run(argv: &[String]) -> anyhow::Result<()> {
             let (at, text) = (step(&find(&store, id)?, n)?, line(text)?);
             change(&store, id, |g| g.items[at].text = text)?;
         }
-        [
-            verb @ ("tick" | "untick" | "remove" | "up" | "down"),
-            id,
-            n,
-        ] => {
+        [verb @ ("tick" | "untick" | "remove" | "up" | "down"), id, n] => {
             let goal = find(&store, id)?;
             let at = step(&goal, n)?;
             let last = goal.items.len() - 1;

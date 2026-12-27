@@ -7,7 +7,7 @@ use clap::error::ErrorKind;
 use clap::{Args, Parser, Subcommand};
 use std::path::Path;
 
-use anyhow::{Context, bail, ensure};
+use anyhow::{Context, ensure};
 
 use crate::goal::audit;
 use crate::goal::{Audit, Status, Store};
@@ -44,7 +44,9 @@ pub fn args_for(argv: Vec<String>) -> Result<GoalArgs, clap::Error> {
         .unwrap_or(false);
     let flagged = argv.iter().any(|a| a.starts_with('-'));
     let prose = matches!(argv.first().map(String::as_str), Some("pause" | "resume"))
-        && argv.get(1).is_some_and(|a| !a.starts_with("g-") && !a.starts_with('-'));
+        && argv
+            .get(1)
+            .is_some_and(|a| !a.starts_with("g-") && !a.starts_with('-'));
     if !argv.is_empty() && (!verb || prose) {
         return Ok(GoalArgs {
             command: Some(GoalCommand::New { desc: argv }),
@@ -151,7 +153,7 @@ pub fn run_at(args: &GoalArgs, home: &Path, cwd: &Path, session: &str) -> anyhow
     let store = Store::new(home)?;
     match &args.command {
         // `/goal` bare — status of the active goal.
-        None => Ok(status_reply(&store)),
+        None => Ok(status_reply(&store, session)),
         Some(GoalCommand::New { desc }) => {
             ensure!(!desc.is_empty(), "usage: /goal new <description>");
             create(&store, &desc.join(" "), cwd, session).map(|(_, r)| r)
@@ -159,13 +161,13 @@ pub fn run_at(args: &GoalArgs, home: &Path, cwd: &Path, session: &str) -> anyhow
         Some(GoalCommand::List { scope }) => {
             Ok(list_reply(&store, scope.as_deref() == Some("all")))
         }
-        Some(GoalCommand::Show { id }) => show(&store, id.as_deref()),
-        Some(GoalCommand::Done { arg }) => done(&store, arg.as_deref()),
-        Some(GoalCommand::Check { n, id }) => check_item(&store, *n, id.as_deref()),
-        Some(GoalCommand::Drop { id }) => drop_goal(&store, id.as_deref()),
-        Some(GoalCommand::Pause { id }) => pause(&store, id.as_deref()),
+        Some(GoalCommand::Show { id }) => show(&store, id.as_deref(), session),
+        Some(GoalCommand::Done { arg }) => done(&store, arg.as_deref(), session),
+        Some(GoalCommand::Check { n, id }) => check_item(&store, *n, id.as_deref(), session),
+        Some(GoalCommand::Drop { id }) => drop_goal(&store, id.as_deref(), session),
+        Some(GoalCommand::Pause { id }) => pause(&store, id.as_deref(), session),
         Some(GoalCommand::Resume { id }) => resume(&store, id.as_deref(), session),
-        Some(GoalCommand::Wait { reason }) => wait(&store, &reason.join(" ")),
+        Some(GoalCommand::Wait { reason }) => wait(&store, &reason.join(" "), session),
         Some(GoalCommand::Audit { id }) => kickoff(&store, id.as_deref(), cwd, session),
         Some(GoalCommand::AuditRun { id, cwd: c }) => {
             let dir = c
@@ -236,9 +238,9 @@ fn headline(g: &crate::goal::Goal) -> String {
     }
 }
 
-fn status_reply(store: &Store) -> Reply {
-    let Some(g) = store.active() else {
-        return Reply::text("no active goal \u{2014} /goal <description> starts one\n");
+fn status_reply(store: &Store, session: &str) -> Reply {
+    let Some(g) = store.active(session) else {
+        return Reply::text(format!("{NO_GOAL}\n"));
     };
     let mut rows = vec![row(headline(&g))];
     if let Some((n, item)) = g.next_open() {
@@ -247,7 +249,7 @@ fn status_reply(store: &Store) -> Reply {
     rows.push(dim_row(
         "/goal show \u{b7} check <n> \u{b7} done \u{b7} drop \u{b7} audit \u{b7} list",
     ));
-    Reply::card(status_line(store), goal_card(&g, rows))
+    Reply::card(status_line(store, session), goal_card(&g, rows))
 }
 
 fn list_reply(store: &Store, all: bool) -> Reply {
@@ -283,8 +285,8 @@ fn list_reply(store: &Store, all: bool) -> Reply {
     )
 }
 
-fn status_line(store: &Store) -> String {
-    match store.active() {
+fn status_line(store: &Store, session: &str) -> String {
+    match store.active(session) {
         Some(g) => {
             let mut s = format!("{}\n", g.summary());
             if let Some((n, item)) = g.next_open() {
@@ -293,7 +295,7 @@ fn status_line(store: &Store) -> String {
             s.push_str("verbs: /goal show · check <n> · done · drop · audit · list\n");
             s
         }
-        None => "no active goal — /goal <description> starts one\n".to_string(),
+        None => format!("{NO_GOAL}\n"),
     }
 }
 
@@ -310,10 +312,17 @@ fn list(store: &Store) -> String {
     out
 }
 
-fn show(store: &Store, id: Option<&str>) -> anyhow::Result<Reply> {
+fn missing(sel: &str) -> anyhow::Error {
+    match sel {
+        "" => anyhow::anyhow!(NO_GOAL),
+        _ => anyhow::anyhow!("no goal matching '{sel}'"),
+    }
+}
+
+fn show(store: &Store, id: Option<&str>, session: &str) -> anyhow::Result<Reply> {
     let sel = id.unwrap_or("");
-    let Some(g) = store.resolve(sel) else {
-        bail!("no goal matching '{sel}'");
+    let Some(g) = store.resolve(sel, session) else {
+        return Err(missing(sel));
     };
     let path = g.path(&store.home);
     let mut out = format!("{}\n", g.summary());
@@ -357,16 +366,19 @@ fn show(store: &Store, id: Option<&str>) -> anyhow::Result<Reply> {
     Ok(Reply::card(out, goal_card(&g, rows)))
 }
 
-fn target(store: &Store, id: Option<&str>) -> anyhow::Result<crate::goal::Goal> {
+const NO_GOAL: &str = "this chat has no active goal \u{2014} /goal <description> starts one, \
+    /goal list shows the others and /goal resume <id> moves one here";
+
+fn target(store: &Store, id: Option<&str>, session: &str) -> anyhow::Result<crate::goal::Goal> {
     let found = match id {
         Some(id) => store.find(id).filter(|g| g.status == Status::Active),
-        None => store.active(),
+        None => store.active(session),
     };
-    found.context("no active goal")
+    found.context(NO_GOAL)
 }
 
-pub fn pause(store: &Store, id: Option<&str>) -> anyhow::Result<Reply> {
-    let mut g = target(store, id)?;
+pub fn pause(store: &Store, id: Option<&str>, session: &str) -> anyhow::Result<Reply> {
+    let mut g = target(store, id, session)?;
     store.update(&mut g, |g| {
         g.paused = true;
         g.held = true;
@@ -378,8 +390,8 @@ pub fn pause(store: &Store, id: Option<&str>) -> anyhow::Result<Reply> {
     ))
 }
 
-fn wait(store: &Store, reason: &str) -> anyhow::Result<Reply> {
-    let mut g = store.active().context("no active goal")?;
+fn wait(store: &Store, reason: &str, session: &str) -> anyhow::Result<Reply> {
+    let mut g = store.active(session).context(NO_GOAL)?;
     let reason: String = reason
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -407,7 +419,7 @@ fn wait(store: &Store, reason: &str) -> anyhow::Result<Reply> {
 }
 
 pub fn resume(store: &Store, id: Option<&str>, session: &str) -> anyhow::Result<Reply> {
-    let mut g = target(store, id)?;
+    let mut g = target(store, id, session)?;
     store.update(&mut g, |g| {
         g.paused = false;
         g.held = false;
@@ -460,15 +472,20 @@ fn create(
 
 /// `/goal done` (mark whole goal), `/goal done <n>` (item n of the active
 /// goal), `/goal done <id>` (that goal).
-fn done(store: &Store, arg: Option<&str>) -> anyhow::Result<Reply> {
-    done_inner(store, arg, None)
+fn done(store: &Store, arg: Option<&str>, session: &str) -> anyhow::Result<Reply> {
+    done_inner(store, arg, None, session)
 }
 
-fn check_item(store: &Store, n: usize, id: Option<&str>) -> anyhow::Result<Reply> {
-    done_inner(store, id, Some(n))
+fn check_item(store: &Store, n: usize, id: Option<&str>, session: &str) -> anyhow::Result<Reply> {
+    done_inner(store, id, Some(n), session)
 }
 
-fn done_inner(store: &Store, sel: Option<&str>, n: Option<usize>) -> anyhow::Result<Reply> {
+fn done_inner(
+    store: &Store,
+    sel: Option<&str>,
+    n: Option<usize>,
+    session: &str,
+) -> anyhow::Result<Reply> {
     // A bare `done N` reads as an item number; anything else as a goal id.
     let (sel, n) = match (sel, n) {
         (Some(a), None) => match a.parse::<usize>() {
@@ -478,8 +495,8 @@ fn done_inner(store: &Store, sel: Option<&str>, n: Option<usize>) -> anyhow::Res
         (s, n) => (s, n),
     };
     let sel = sel.unwrap_or("");
-    let Some(mut g) = store.resolve(sel) else {
-        bail!("no goal matching '{sel}'");
+    let Some(mut g) = store.resolve(sel, session) else {
+        return Err(missing(sel));
     };
     if let Some(n) = n {
         ensure!(
@@ -545,10 +562,10 @@ fn done_inner(store: &Store, sel: Option<&str>, n: Option<usize>) -> anyhow::Res
     Ok(note(&g, plain, shown))
 }
 
-fn drop_goal(store: &Store, id: Option<&str>) -> anyhow::Result<Reply> {
+fn drop_goal(store: &Store, id: Option<&str>, session: &str) -> anyhow::Result<Reply> {
     let sel = id.unwrap_or("");
-    let Some(mut g) = store.resolve(sel) else {
-        bail!("no goal matching '{sel}'");
+    let Some(mut g) = store.resolve(sel, session) else {
+        return Err(missing(sel));
     };
     store.update(&mut g, |g| g.status = Status::Dropped)?;
     let path = g.path(&store.home).display().to_string();
@@ -564,15 +581,7 @@ fn drop_goal(store: &Store, id: Option<&str>) -> anyhow::Result<Reply> {
 
 fn kickoff(store: &Store, id: Option<&str>, cwd: &Path, session: &str) -> anyhow::Result<Reply> {
     let sel = id.unwrap_or("");
-    let goal = store
-        .resolve(sel)
-        .or_else(|| {
-            store
-                .list()
-                .into_iter()
-                .find(|g| g.status != Status::Dropped)
-        })
-        .context("no goal to audit")?;
+    let goal = store.resolve(sel, session).context("no goal to audit")?;
     Ok(Reply::text(audit::kickoff(store, &goal, cwd, session)?))
 }
 
@@ -711,23 +720,24 @@ pub fn tool_call(
             let all = args.get("all").and_then(|a| a.as_bool()).unwrap_or(false);
             return (list_reply(store, all).text, false);
         }
-        "show" => return reply_result(show(store, sel_opt)),
-        "pause" => return reply_result(pause(store, None)),
-        "resume" => return reply_result(resume(store, None, session)),
+        "show" => return reply_result(show(store, sel_opt, session)),
+        "pause" => return reply_result(pause(store, sel_opt, session)),
+        "resume" => return reply_result(resume(store, sel_opt, session)),
         "wait" => {
             return reply_result(wait(
                 store,
                 args.get("reason").and_then(|r| r.as_str()).unwrap_or(""),
+                session,
             ));
         }
-        "drop" => return reply_result(drop_goal(store, sel_opt)),
+        "drop" => return reply_result(drop_goal(store, sel_opt, session)),
         _ => {}
     }
-    let mut goal = match store.resolve(sel) {
+    let mut goal = match store.resolve(sel, session) {
         Some(g) => g,
         None => {
             return (
-                "no active goal — start one with action=new or /goal <description>".to_string(),
+                "this chat has no active goal \u{2014} start one with action=new, or pass the `goal_id` of another from action=list".to_string(),
                 true,
             );
         }

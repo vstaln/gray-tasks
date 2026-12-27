@@ -408,9 +408,13 @@ impl Store {
         goals
     }
 
-    /// The "current" goal: most recently updated still-active one.
-    pub fn active(&self) -> Option<Goal> {
-        self.list().into_iter().find(|g| g.status == Status::Active)
+    /// The chat's own goal: its most recently updated still-active one. With
+    /// no `session` (a terminal), the most recent of any chat.
+    pub fn active(&self, session: &str) -> Option<Goal> {
+        let owned = |g: &Goal| session.is_empty() || g.session == session;
+        self.list()
+            .into_iter()
+            .find(|g| g.status == Status::Active && owned(g))
     }
 
     /// Resolve a user-supplied id or unambiguous id prefix.
@@ -429,11 +433,14 @@ impl Store {
     /// `selector` empty → the current goal (active when one exists, else the
     /// most recently updated non-dropped goal — `/goal drop` after `done`
     /// still finds it); else id/prefix lookup.
-    pub fn resolve(&self, selector: &str) -> Option<Goal> {
+    pub fn resolve(&self, selector: &str, session: &str) -> Option<Goal> {
         if selector.is_empty() {
-            self.list()
-                .into_iter()
-                .find(|g| g.status != Status::Dropped)
+            let owned = |g: &Goal| session.is_empty() || g.session == session;
+            self.active(session).or_else(|| {
+                self.list()
+                    .into_iter()
+                    .find(|g| g.status != Status::Dropped && owned(g))
+            })
         } else {
             self.find(selector)
         }
@@ -582,9 +589,9 @@ pub const GOAL_POLICY: &str = "Goals: persistent task goals live in ~/.gray/goal
 
 /// The `prompt/context` block: policy + the active goal and its next
 /// unchecked item + last audit verdict.
-pub fn served_text(store: &Store) -> String {
+pub fn served_text(store: &Store, session: &str) -> String {
     let mut text = GOAL_POLICY.to_string();
-    let Some(goal) = store.active() else {
+    let Some(goal) = store.active(session).filter(|_| !session.is_empty()) else {
         return text;
     };
     let (done, total) = goal.progress();
@@ -608,8 +615,8 @@ pub fn served_text(store: &Store) -> String {
 /// The `agent/before_start` nudge: fires once after a refused completion
 /// claim while open items remain. Clears `claim_blocked` so it nags once
 /// per claim, not every turn.
-pub fn completion_nudge(store: &Store) -> Option<String> {
-    let mut goal = store.active()?;
+pub fn completion_nudge(store: &Store, session: &str) -> Option<String> {
+    let mut goal = store.active(session).filter(|_| !session.is_empty())?;
     if !goal.claim_blocked {
         return None;
     }
@@ -691,12 +698,9 @@ pub fn note_input(store: &Store, params: &serde_json::Value) {
     let Some(sid) = params["session"]["id"].as_str().filter(|s| !s.is_empty()) else {
         return;
     };
-    let Some(mut goal) = store.active() else {
+    let Some(mut goal) = store.active(sid) else {
         return;
     };
-    if goal.session != sid {
-        return;
-    }
     let text = params["text"].as_str().unwrap_or("");
     let continuing = text.contains(&continuation_lead(&goal.id));
     let automated = AUTOMATED_PREFIXES.iter().any(|p| text.starts_with(p));
@@ -732,10 +736,7 @@ pub fn continuation(
     if !params["error"].is_null() || params["interactive"] == serde_json::json!(false) {
         return None;
     }
-    let mut goal = store.active()?;
-    if goal.session != sid {
-        return None;
-    }
+    let mut goal = store.active(sid)?;
     let key = progress_key(&goal);
     let progressed = key != goal.seen;
     if goal.paused && (goal.held || !progressed) {
@@ -868,12 +869,12 @@ pub fn queue_entry(
 }
 
 pub fn footer_status(store: &Store, sid: &str) -> String {
-    let Some(goal) = store.active() else {
-        return String::new();
-    };
-    if sid.is_empty() || goal.session != sid {
+    if sid.is_empty() {
         return String::new();
     }
+    let Some(goal) = store.active(sid) else {
+        return String::new();
+    };
     let (done, total) = goal.progress();
     if goal.paused {
         return "\u{25ce} goal paused".to_string();
@@ -930,7 +931,7 @@ mod tests {
                     "text": prefix,
                 }),
             );
-            let loaded = store.active().unwrap();
+            let loaded = store.active("").unwrap();
             assert!(!loaded.continuing);
             assert_eq!(loaded.stalls, 1);
 
@@ -943,7 +944,7 @@ mod tests {
                 }),
             );
             assert!(cont.is_some());
-            let after = store.active().unwrap();
+            let after = store.active("").unwrap();
             assert_eq!(after.stalls, 1);
             assert!(!after.paused);
         }
@@ -969,7 +970,7 @@ mod tests {
                 "text": format!("{lead}0/0 items done)."),
             }),
         );
-        assert!(store.active().unwrap().continuing);
+        assert!(store.active("").unwrap().continuing);
         assert!(
             continuation(
                 &store,
@@ -977,7 +978,7 @@ mod tests {
             )
             .is_some()
         );
-        let g1 = store.active().unwrap();
+        let g1 = store.active("").unwrap();
         assert_eq!(g1.stalls, 1);
         assert!(!g1.continuing);
 
@@ -988,7 +989,7 @@ mod tests {
                 "text": "user message resets stalls",
             }),
         );
-        let g_reset = store.active().unwrap();
+        let g_reset = store.active("").unwrap();
         assert_eq!(g_reset.stalls, 0);
         assert!(!g_reset.continuing);
 
@@ -1007,7 +1008,7 @@ mod tests {
                 )
                 .is_some()
             );
-            assert_eq!(store.active().unwrap().stalls, expected_stalls);
+            assert_eq!(store.active("").unwrap().stalls, expected_stalls);
         }
 
         note_input(
@@ -1024,7 +1025,7 @@ mod tests {
             )
             .is_none()
         );
-        let g_paused = store.active().unwrap();
+        let g_paused = store.active("").unwrap();
         assert_eq!(g_paused.stalls, STALL_LIMIT);
         assert!(g_paused.paused);
     }

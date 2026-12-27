@@ -197,6 +197,7 @@ fn manifest(parts: &parts::Parts) -> Value {
         "capabilities": capabilities,
         "widget": parts.on("loop"),
         "pages": if parts.on("goal") { json!([goal::page::declared()]) } else { json!([]) },
+        "composer_actions": if parts.on("goal") { json!([goal::page::action()]) } else { json!([]) },
         "parts": parts.manifest(PARTS),
     })
 }
