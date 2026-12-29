@@ -296,7 +296,7 @@ fn dispatch(owner: Owner, req: &Value, ask: &mut Ask, link: &r#loop::HostLink) -
 }
 
 fn tasks_command(parts: &parts::Parts) -> String {
-    let rows: [(&str, &str); 8] = [
+    let rows: [(&str, &str); 9] = [
         ("todo", "/todos    per-project todo list (tool: todo)"),
         (
             "kanban",
@@ -310,6 +310,10 @@ fn tasks_command(parts: &parts::Parts) -> String {
             "loop",
             "/loop     scheduled and self-paced loops (loop_* tools)",
         ),
+        (
+            "monitor",
+            "/monitor  wake the session on a command's output (tool: monitor)",
+        ),
         ("gsd", "/gsd      spec, plan, tasks loop (tool: gsd_task)"),
         (
             "workflows",
@@ -322,7 +326,7 @@ fn tasks_command(parts: &parts::Parts) -> String {
         ),
     ];
     let mut out = format!(
-        "gray-tasks {} — one sidecar, eight parts:",
+        "gray-tasks {} — one sidecar, nine parts:",
         env!("CARGO_PKG_VERSION")
     );
     for (name, row) in rows {

@@ -148,21 +148,46 @@ fn is_safe_segment(segment: &str) -> bool {
     !is_destructive(segment) && compiled(SAFE_PATTERNS).iter().any(|p| p.is_match(segment))
 }
 
+const SHELL_TOKEN: &str = concat!(
+    r"(?s)(?:&?>>?[ \t]*/dev/null|>&[12])?",
+    r"(?:([|&;\n])|[ \t](?:#[^\n]*|\\\n)?|\z)",
+    r"|('[^']*'",
+    r#"|"(?:[^"\\$`]|\$?\\[^\n]|\$[^"\\$`({\[]|\$\{[A-Za-z0-9_]+\})*\$?""#,
+    r"|\$(?:[A-Za-z0-9_? ]|\{[A-Za-z0-9_]+\}|'(?:[^'\\]|\\[^'])*')",
+    r"|\\[^\n]|<<<|<[ \t]*[A-Za-z0-9_./~-]",
+    r#"|[^ \t\n'"\\`$<>()|&;#][^ \t\n'"\\`$<>()|&;]*)"#,
+);
+
 /// Split a command line into pipe/chain segments: `|`, `||`, `&&`, `;`,
-/// and newlines. A segment only needs to be safe if it's non-empty.
-fn segments(command: &str) -> Vec<&str> {
-    command
-        .split(['|', '&', ';', '\n'])
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect()
+/// and newlines, outside quotes. A segment only needs to be safe if it's
+/// non-empty. `None` when a part of the line is not one of the plain forms
+/// in `SHELL_TOKEN`: a substitution, a subshell, a redirection to a file.
+fn segments(command: &str) -> Option<Vec<String>> {
+    static TOKEN: OnceLock<regex::Regex> = OnceLock::new();
+    let token = TOKEN.get_or_init(|| regex::Regex::new(SHELL_TOKEN).unwrap());
+    let mut out = vec![String::new()];
+    let mut end = 0;
+    for t in token.captures_iter(command) {
+        let whole = t.get(0)?;
+        if whole.start() != end {
+            return None;
+        }
+        end = whole.end();
+        match (t.get(1), t.get(2)) {
+            (Some(_), _) => out.push(String::new()),
+            (_, Some(text)) => out.last_mut()?.push_str(text.as_str()),
+            _ => out.last_mut()?.push(' '),
+        }
+    }
+    out.retain(|s| !s.trim().is_empty());
+    (end == command.len()).then_some(out)
 }
 
 /// Plan-mode bash verdict: every segment must match a SAFE pattern and no
 /// segment may match a DESTRUCTIVE one.
 fn is_safe_command(command: &str) -> bool {
-    let segs = segments(command);
-    !segs.is_empty() && segs.iter().all(|s| is_safe_segment(s))
+    segments(command)
+        .is_some_and(|segs| !segs.is_empty() && segs.iter().all(|s| is_safe_segment(s)))
 }
 
 fn gray_home() -> PathBuf {
