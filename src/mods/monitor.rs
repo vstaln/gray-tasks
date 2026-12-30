@@ -460,7 +460,7 @@ fn watch(
     }
     let failed = exited.is_some_and(|(_, status)| !status.success());
     let mut text = batch.take();
-    if failed {
+    if failed || exited.is_none() {
         let raw = monitor.errors.lock().unwrap_or_else(|e| e.into_inner());
         let tail = String::from_utf8_lossy(&raw);
         if !tail.trim().is_empty() {
