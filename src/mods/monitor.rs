@@ -23,6 +23,8 @@ const MAX_RUNNING: usize = 16;
 const OUTPUT_KEPT: usize = 8000;
 const CLEAN_EXIT_NOTICE: Duration = Duration::from_secs(10);
 const STOP_USER: u8 = 1;
+const STOP_LEFT: u8 = 2;
+const STOP_SHUTDOWN: u8 = 3;
 
 static RUNNING: Mutex<Vec<Arc<Monitor>>> = Mutex::new(Vec::new());
 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -38,6 +40,7 @@ struct Monitor {
     output: Mutex<String>,
     events: AtomicU64,
     stop: AtomicU8,
+    state: PathBuf,
 }
 
 pub fn manifest_monitor() -> Value {
@@ -114,6 +117,35 @@ fn tool(params: &Value, sid: &str, link: &HostLink) -> Result<String, String> {
     }
 }
 
+fn state_file(sid: &str, id: &str) -> Option<PathBuf> {
+    let home = crate::goal::gray_home().ok()?;
+    Some(home.join("monitor").join(sid).join(format!("{id}.json")))
+}
+
+fn write_json(path: &Path, body: &Value) -> bool {
+    let Some(dir) = path.parent() else {
+        return false;
+    };
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let Ok(mut file) = tempfile::Builder::new().prefix(".state-").tempfile_in(dir) else {
+        return false;
+    };
+    file.write_all(body.to_string().as_bytes()).is_ok() && file.persist(path).is_ok()
+}
+
+fn flat(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn lost_end(why: &str, command: &str) -> String {
+    format!(
+        "was stopped by Gray because {why}; command: {}",
+        clip(&flat(command), 240)
+    )
+}
+
 fn start(params: &Value, args: &Value, sid: &str, link: &HostLink) -> Result<String, String> {
     let text = |key: &str| args[key].as_str().map(str::trim).filter(|s| !s.is_empty());
     let command = text("command").ok_or("monitor needs a command")?;
@@ -144,6 +176,7 @@ fn start(params: &Value, args: &Value, sid: &str, link: &HostLink) -> Result<Str
     if running.len() >= MAX_RUNNING {
         return Err(format!("{MAX_RUNNING} monitors are already running"));
     }
+    let id = format!("m{}", NEXT.fetch_add(1, Ordering::Relaxed));
     let mut child = sh_cmd(command)
         .current_dir(&cwd)
         .env("PYTHONUNBUFFERED", "1")
@@ -152,8 +185,26 @@ fn start(params: &Value, args: &Value, sid: &str, link: &HostLink) -> Result<Str
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("could not start the monitor: {e}"))?;
+    let pid = u64::from(child.id());
+    let owner = u64::from(std::process::id());
+    let state = state_file(sid, &id).ok_or("monitor cannot keep recovery state")?;
+    let saved = json!({
+        "id": id,
+        "session": sid,
+        "description": description.clone(),
+        "command": command,
+        "pid": pid,
+        "birth": crate::r#loop::process_birth(pid).unwrap_or(0),
+        "owner": owner,
+        "owner_birth": crate::r#loop::process_birth(owner).unwrap_or(0),
+    });
+    if !write_json(&state, &saved) {
+        kill_tree(pid);
+        let _ = child.wait();
+        return Err("could not save the monitor recovery state".into());
+    }
     let monitor = Arc::new(Monitor {
-        id: format!("m{}", NEXT.fetch_add(1, Ordering::Relaxed)),
+        id,
         description,
         command: command.to_string(),
         session: sid.to_string(),
@@ -163,6 +214,7 @@ fn start(params: &Value, args: &Value, sid: &str, link: &HostLink) -> Result<Str
         output: Mutex::new(String::new()),
         events: AtomicU64::new(0),
         stop: AtomicU8::new(0),
+        state,
     });
     running.push(monitor.clone());
     drop(running);
@@ -187,6 +239,7 @@ fn start(params: &Value, args: &Value, sid: &str, link: &HostLink) -> Result<Str
     let shown = monitor.id.clone();
     std::thread::spawn(move || {
         watch(&monitor, child, &rx, &errors, &inbox, timeout, &out);
+        let _ = std::fs::remove_file(&monitor.state);
         RUNNING
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -250,14 +303,14 @@ pub fn stop_others(sid: &str) {
     }
     for m in RUNNING.lock().unwrap_or_else(|e| e.into_inner()).iter() {
         if m.session != sid {
-            m.stop.store(STOP_USER, Ordering::Relaxed);
+            m.stop.store(STOP_LEFT, Ordering::Relaxed);
         }
     }
 }
 
 pub fn shutdown() {
     for m in RUNNING.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-        m.stop.store(STOP_USER, Ordering::Relaxed);
+        m.stop.store(STOP_SHUTDOWN, Ordering::Relaxed);
     }
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline && !RUNNING.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
@@ -301,8 +354,13 @@ fn watch(
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
-        if monitor.stop.load(Ordering::Relaxed) != 0 {
-            break "stopped".to_string();
+        let cause = monitor.stop.load(Ordering::Relaxed);
+        if cause != 0 {
+            break match cause {
+                STOP_LEFT => lost_end("this chat was left", &monitor.command),
+                STOP_SHUTDOWN => lost_end("this session closed", &monitor.command),
+                _ => "stopped".to_string(),
+            };
         }
         if exited.is_none()
             && let Ok(Some(status)) = child.try_wait()
@@ -358,8 +416,10 @@ fn watch(
     let clean = exited.is_some_and(|(_, status)| status.success());
     let due =
         !text.trim().is_empty() || last_event.is_none_or(|at| at.elapsed() >= CLEAN_EXIT_NOTICE);
-    let requested = monitor.stop.load(Ordering::Relaxed) == STOP_USER;
-    if !requested && (!clean || due) {
+    let cause = monitor.stop.load(Ordering::Relaxed);
+    let requested = cause == STOP_USER;
+    let lost = matches!(cause, STOP_LEFT | STOP_SHUTDOWN);
+    if !requested && (lost || !clean || due) {
         send(monitor, inbox, text.trim(), Some(&ended));
     }
 }
@@ -376,9 +436,16 @@ fn send(monitor: &Monitor, inbox: &Path, text: &str, ended: Option<&str>) -> Opt
             *output = output.chars().skip(extra).collect();
         }
     }
-    let Monitor {
-        id, description, ..
-    } = monitor;
+    write_event(inbox, &monitor.id, &monitor.description, text, ended)
+}
+
+fn write_event(
+    inbox: &Path,
+    id: &str,
+    description: &str,
+    text: &str,
+    ended: Option<&str>,
+) -> Option<PathBuf> {
     let mut prompt = format!("<monitor-event description=\"{description}\" id=\"{id}\">\n");
     if !text.is_empty() {
         prompt.push_str(&text.replace("</monitor-event>", ""));
@@ -409,6 +476,67 @@ fn write_entry(dir: &Path, body: &Value) -> Option<PathBuf> {
     file.write_all(body.to_string().as_bytes()).ok()?;
     file.persist(&path).ok()?;
     Some(path)
+}
+
+fn same_process(pid: u64, birth: u64) -> bool {
+    pid != 0 && birth != 0 && crate::r#loop::process_birth(pid) == Some(birth)
+}
+
+pub fn recover_orphans() {
+    let Ok(home) = crate::goal::gray_home() else {
+        return;
+    };
+    let Ok(sessions) = std::fs::read_dir(home.join("monitor")) else {
+        return;
+    };
+    for session in sessions.flatten() {
+        if !session.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(session.path()) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(saved) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            let number = |key: &str| saved.get(key).and_then(Value::as_u64).unwrap_or(0);
+            if same_process(number("owner"), number("owner_birth")) {
+                continue;
+            }
+            let pid = number("pid");
+            if same_process(pid, number("birth")) {
+                kill_tree(pid);
+            }
+            let sid = saved.get("session").and_then(Value::as_str).unwrap_or("");
+            let id = saved.get("id").and_then(Value::as_str).unwrap_or("");
+            let Some(target) = inbox(sid) else {
+                continue;
+            };
+            if id.is_empty() {
+                continue;
+            }
+            let description = saved
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("monitor");
+            let command = saved.get("command").and_then(Value::as_str).unwrap_or("");
+            let ended = format!(
+                "was lost when Gray stopped; command: {}",
+                clip(&flat(command), 240)
+            );
+            if write_event(&target, id, description, "", Some(&ended)).is_some() {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
 }
 
 fn inbox(sid: &str) -> Option<PathBuf> {

@@ -483,6 +483,7 @@ fn handle_inner(
 }
 
 fn sidecar(parts: &parts::Parts) -> std::io::Result<()> {
+    monitor::recover_orphans();
     let stdout = Arc::new(Mutex::new(std::io::stdout()));
     let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
     let counter = Arc::new(Mutex::new(0u64));
