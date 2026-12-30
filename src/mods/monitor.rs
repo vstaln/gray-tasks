@@ -13,7 +13,8 @@ use crate::r#loop::{HostLink, kill_tree, sh_cmd};
 const LINE_LIMIT: usize = 500;
 const BATCH_LIMIT: usize = 3000;
 const BUFFER_CAP: usize = 1024 * 1024;
-const DEBOUNCE: Duration = Duration::from_millis(200);
+const QUIET: Duration = Duration::from_secs(2);
+const CAP: Duration = Duration::from_secs(5);
 const BUCKET: u32 = 10;
 const REFILL: Duration = Duration::from_millis(2000);
 const NOISY_FOR: Duration = Duration::from_secs(30);
@@ -274,16 +275,20 @@ fn watch(
 ) {
     let mut batch = Batch::default();
     let mut limiter = Limiter::new();
-    let mut fresh: Option<Instant> = None;
+    let mut first: Option<Instant> = None;
+    let mut latest: Option<Instant> = None;
     let mut unread: Option<PathBuf> = None;
     let mut exited: Option<(Instant, std::process::ExitStatus)> = None;
     let mut open = true;
     let ended = loop {
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(line) => {
+                let now = Instant::now();
+                first.get_or_insert(now);
+                latest = Some(now);
                 batch.push(line);
-                fresh.get_or_insert_with(Instant::now);
                 while let Ok(line) = rx.try_recv() {
+                    latest = Some(Instant::now());
                     batch.push(line);
                 }
             }
@@ -312,16 +317,17 @@ fn watch(
         if timeout.is_some_and(|t| monitor.started.elapsed() > t) {
             break "timed out".to_string();
         }
-        if fresh.is_none_or(|at| at.elapsed() < DEBOUNCE)
-            || unread.as_ref().is_some_and(|p| p.exists())
-        {
+        let ready = latest.is_some_and(|at| at.elapsed() >= QUIET)
+            || first.is_some_and(|at| at.elapsed() >= CAP);
+        if !ready || unread.as_ref().is_some_and(|p| p.exists()) {
             continue;
         }
         match limiter.check() {
             Gate::Open => {
                 unread = send(monitor, inbox, &batch.take(), None);
                 push_status(out, &monitor.session);
-                fresh = None;
+                first = None;
+                latest = None;
             }
             Gate::Wait => {}
             Gate::Noisy => {
