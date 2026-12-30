@@ -27,7 +27,6 @@ const STOP_LEFT: u8 = 2;
 const STOP_SHUTDOWN: u8 = 3;
 
 static RUNNING: Mutex<Vec<Arc<Monitor>>> = Mutex::new(Vec::new());
-static NEXT: AtomicU64 = AtomicU64::new(1);
 
 struct Monitor {
     id: String,
@@ -146,6 +145,22 @@ fn lost_end(why: &str, command: &str) -> String {
     )
 }
 
+fn next_id(sid: &str) -> Option<u64> {
+    static SEQ: Mutex<()> = Mutex::new(());
+    let _guard = SEQ.lock().unwrap_or_else(|e| e.into_inner());
+    let path = crate::goal::gray_home()
+        .ok()?
+        .join("monitor")
+        .join(sid)
+        .join("next");
+    let n = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| t.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+        + 1;
+    write_json(&path, &json!(n)).then_some(n)
+}
+
 fn start(params: &Value, args: &Value, sid: &str, link: &HostLink) -> Result<String, String> {
     let text = |key: &str| args[key].as_str().map(str::trim).filter(|s| !s.is_empty());
     let command = text("command").ok_or("monitor needs a command")?;
@@ -176,7 +191,8 @@ fn start(params: &Value, args: &Value, sid: &str, link: &HostLink) -> Result<Str
     if running.len() >= MAX_RUNNING {
         return Err(format!("{MAX_RUNNING} monitors are already running"));
     }
-    let id = format!("m{}", NEXT.fetch_add(1, Ordering::Relaxed));
+    let seq = next_id(sid).ok_or("monitor cannot keep recovery state")?;
+    let id = format!("m{seq}");
     let mut child = sh_cmd(command)
         .current_dir(&cwd)
         .env("PYTHONUNBUFFERED", "1")
