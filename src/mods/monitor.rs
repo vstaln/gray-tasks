@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -22,6 +22,7 @@ const MAX_TIMEOUT_MS: u64 = 10 * 60 * 60 * 1000;
 const MAX_RUNNING: usize = 16;
 const OUTPUT_KEPT: usize = 8000;
 const CLEAN_EXIT_NOTICE: Duration = Duration::from_secs(10);
+const STOP_USER: u8 = 1;
 
 static RUNNING: Mutex<Vec<Arc<Monitor>>> = Mutex::new(Vec::new());
 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -36,7 +37,7 @@ struct Monitor {
     updated_at: AtomicU64,
     output: Mutex<String>,
     events: AtomicU64,
-    stop: AtomicBool,
+    stop: AtomicU8,
 }
 
 pub fn manifest_monitor() -> Value {
@@ -161,7 +162,7 @@ fn start(params: &Value, args: &Value, sid: &str, link: &HostLink) -> Result<Str
         updated_at: AtomicU64::new(0),
         output: Mutex::new(String::new()),
         events: AtomicU64::new(0),
-        stop: AtomicBool::new(false),
+        stop: AtomicU8::new(0),
     });
     running.push(monitor.clone());
     drop(running);
@@ -214,7 +215,7 @@ fn stop(sid: &str, which: &str) -> Result<String, String> {
         });
     }
     for m in &hits {
-        m.stop.store(true, Ordering::Relaxed);
+        m.stop.store(STOP_USER, Ordering::Relaxed);
     }
     let ids: Vec<_> = hits.iter().map(|m| m.id.as_str()).collect();
     Ok(format!("Stopped {}.", ids.join(", ")))
@@ -249,14 +250,14 @@ pub fn stop_others(sid: &str) {
     }
     for m in RUNNING.lock().unwrap_or_else(|e| e.into_inner()).iter() {
         if m.session != sid {
-            m.stop.store(true, Ordering::Relaxed);
+            m.stop.store(STOP_USER, Ordering::Relaxed);
         }
     }
 }
 
 pub fn shutdown() {
     for m in RUNNING.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-        m.stop.store(true, Ordering::Relaxed);
+        m.stop.store(STOP_USER, Ordering::Relaxed);
     }
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline && !RUNNING.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
@@ -300,7 +301,7 @@ fn watch(
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
-        if monitor.stop.load(Ordering::Relaxed) {
+        if monitor.stop.load(Ordering::Relaxed) != 0 {
             break "stopped".to_string();
         }
         if exited.is_none()
@@ -357,7 +358,8 @@ fn watch(
     let clean = exited.is_some_and(|(_, status)| status.success());
     let due =
         !text.trim().is_empty() || last_event.is_none_or(|at| at.elapsed() >= CLEAN_EXIT_NOTICE);
-    if !clean || due {
+    let requested = monitor.stop.load(Ordering::Relaxed) == STOP_USER;
+    if !requested && (!clean || due) {
         send(monitor, inbox, text.trim(), Some(&ended));
     }
 }
