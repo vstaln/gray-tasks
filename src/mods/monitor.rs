@@ -15,8 +15,9 @@ const BATCH_LIMIT: usize = 3000;
 const BUFFER_CAP: usize = 1024 * 1024;
 const QUIET: Duration = Duration::from_secs(2);
 const CAP: Duration = Duration::from_secs(5);
-const BUCKET: u32 = 10;
-const REFILL: Duration = Duration::from_millis(2000);
+const MIN_SPACE: Duration = Duration::from_secs(10);
+const MAX_SPACE: Duration = Duration::from_secs(40);
+const SPACE_RESET: Duration = Duration::from_secs(30);
 const NOISY_FOR: Duration = Duration::from_secs(30);
 const MAX_TIMEOUT_MS: u64 = 10 * 60 * 60 * 1000;
 const MAX_RUNNING: usize = 16;
@@ -366,7 +367,9 @@ fn watch(
     out: &Mutex<std::io::Stdout>,
 ) {
     let mut batch = Batch::default();
-    let mut limiter = Limiter::new();
+    let mut spacing = Duration::ZERO;
+    let mut noise_since: Option<Instant> = None;
+    let mut prev_line: Option<Instant> = None;
     let mut first: Option<Instant> = None;
     let mut latest: Option<Instant> = None;
     let mut unread: Option<PathBuf> = None;
@@ -377,6 +380,10 @@ fn watch(
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(line) => {
                 let now = Instant::now();
+                if prev_line.is_none_or(|at| now.duration_since(at) >= QUIET) {
+                    noise_since = Some(now);
+                }
+                prev_line = Some(now);
                 monitor.output_at.store(unix_now(), Ordering::Relaxed);
                 first.get_or_insert(now);
                 latest = Some(now);
@@ -416,24 +423,32 @@ fn watch(
         if timeout.is_some_and(|t| monitor.started.elapsed() > t) {
             break "timed out".to_string();
         }
+        let noisy = noise_since.is_some_and(|at| at.elapsed() > NOISY_FOR)
+            && prev_line.is_some_and(|at| at.elapsed() < QUIET);
+        if noisy {
+            break "was stopped because it printed too much for 30 seconds. Start a new one that filters harder, for example with grep --line-buffered".to_string();
+        }
         let ready = latest.is_some_and(|at| at.elapsed() >= QUIET)
             || first.is_some_and(|at| at.elapsed() >= CAP);
         if !ready || unread.as_ref().is_some_and(|p| p.exists()) {
             continue;
         }
-        match limiter.check() {
-            Gate::Open => {
-                unread = send(monitor, inbox, &batch.take(), None);
-                last_event = Some(Instant::now());
-                push_status(out, &monitor.session);
-                first = None;
-                latest = None;
-            }
-            Gate::Wait => {}
-            Gate::Noisy => {
-                break "was stopped because it printed too much for 30 seconds. Start a new one that filters harder, for example with grep --line-buffered".to_string();
-            }
+        if last_event.is_some_and(|at| at.elapsed() < spacing) {
+            continue;
         }
+        unread = send(monitor, inbox, &batch.take(), None);
+        spacing = match (first, last_event) {
+            (Some(first_at), Some(prev))
+                if first_at.saturating_duration_since(prev) < SPACE_RESET =>
+            {
+                (spacing * 2).max(MIN_SPACE).min(MAX_SPACE)
+            }
+            _ => MIN_SPACE,
+        };
+        last_event = Some(Instant::now());
+        push_status(out, &monitor.session);
+        first = None;
+        latest = None;
     };
     if exited.is_none() || open {
         kill_tree(u64::from(child.id()));
@@ -687,55 +702,6 @@ impl Batch {
         match dropped {
             0 => text,
             n => format!("[{n} earlier lines left out]\n{text}"),
-        }
-    }
-}
-
-enum Gate {
-    Open,
-    Wait,
-    Noisy,
-}
-
-struct Limiter {
-    tokens: u32,
-    refilled: Instant,
-    blocked_since: Option<Instant>,
-    blocked_last: Option<Instant>,
-}
-
-impl Limiter {
-    fn new() -> Self {
-        Self {
-            tokens: BUCKET,
-            refilled: Instant::now(),
-            blocked_since: None,
-            blocked_last: None,
-        }
-    }
-
-    fn check(&mut self) -> Gate {
-        let refills = (self.refilled.elapsed().as_millis() / REFILL.as_millis()) as u32;
-        if refills > 0 {
-            self.tokens = self.tokens.saturating_add(refills).min(BUCKET);
-            self.refilled += REFILL * refills;
-        }
-        if self.tokens > 0 {
-            self.tokens -= 1;
-            if self
-                .blocked_last
-                .is_some_and(|at| at.elapsed() > REFILL * 3)
-            {
-                self.blocked_since = None;
-            }
-            return Gate::Open;
-        }
-        self.blocked_last = Some(Instant::now());
-        let since = self.blocked_since.get_or_insert_with(Instant::now);
-        if since.elapsed() > NOISY_FOR {
-            Gate::Noisy
-        } else {
-            Gate::Wait
         }
     }
 }
