@@ -21,6 +21,7 @@ const NOISY_FOR: Duration = Duration::from_secs(30);
 const MAX_TIMEOUT_MS: u64 = 10 * 60 * 60 * 1000;
 const MAX_RUNNING: usize = 16;
 const OUTPUT_KEPT: usize = 8000;
+const CLEAN_EXIT_NOTICE: Duration = Duration::from_secs(10);
 
 static RUNNING: Mutex<Vec<Arc<Monitor>>> = Mutex::new(Vec::new());
 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -279,6 +280,7 @@ fn watch(
     let mut latest: Option<Instant> = None;
     let mut unread: Option<PathBuf> = None;
     let mut exited: Option<(Instant, std::process::ExitStatus)> = None;
+    let mut last_event: Option<Instant> = None;
     let mut open = true;
     let ended = loop {
         match rx.recv_timeout(Duration::from_millis(100)) {
@@ -325,6 +327,7 @@ fn watch(
         match limiter.check() {
             Gate::Open => {
                 unread = send(monitor, inbox, &batch.take(), None);
+                last_event = Some(Instant::now());
                 push_status(out, &monitor.session);
                 first = None;
                 latest = None;
@@ -351,7 +354,12 @@ fn watch(
             text.push_str(&format!("\nstderr:\n{}", tail.trim()));
         }
     }
-    send(monitor, inbox, text.trim(), Some(&ended));
+    let clean = exited.is_some_and(|(_, status)| status.success());
+    let due =
+        !text.trim().is_empty() || last_event.is_none_or(|at| at.elapsed() >= CLEAN_EXIT_NOTICE);
+    if !clean || due {
+        send(monitor, inbox, text.trim(), Some(&ended));
+    }
 }
 
 fn send(monitor: &Monitor, inbox: &Path, text: &str, ended: Option<&str>) -> Option<PathBuf> {
