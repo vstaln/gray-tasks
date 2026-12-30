@@ -45,7 +45,7 @@ pub fn manifest_monitor() -> Value {
         "tools": [{
             "name": "monitor", "label": "Monitor",
             "preview": "{action} {description}{id}\n{command|firstline}",
-            "description": "Watch something in the background. `start` runs a shell command, and each line it prints on stdout wakes this session, so keep working or end your turn instead of polling. Print only lines worth waking up for, include failures as well as success, and use `grep --line-buffered` in pipes. A monitor that prints too much for 30 seconds is stopped. It ends when the command exits, at `timeout_ms`, on `stop`, or when this session closes.",
+            "description": "Be woken when a log line, file or check changes, instead of sleeping. `start` runs a shell command, and each line it prints on stdout wakes this session, so keep working or end your turn instead of polling. Print only lines worth waking up for, include failures as well as success, and use `grep --line-buffered` in pipes. A monitor that prints too much for 30 seconds is stopped. It ends when the command exits, at `timeout_ms`, on `stop`, or when this session closes.",
             "parameters": {
                 "type": "object",
                 "properties": {
