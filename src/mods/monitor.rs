@@ -36,7 +36,9 @@ struct Monitor {
     started: Instant,
     started_at: u64,
     updated_at: AtomicU64,
+    output_at: AtomicU64,
     output: Mutex<String>,
+    errors: Mutex<Vec<u8>>,
     events: AtomicU64,
     stop: AtomicU8,
     state: PathBuf,
@@ -227,7 +229,9 @@ fn start(params: &Value, args: &Value, sid: &str, link: &HostLink) -> Result<Str
         started: Instant::now(),
         started_at: unix_now(),
         updated_at: AtomicU64::new(0),
+        output_at: AtomicU64::new(0),
         output: Mutex::new(String::new()),
+        errors: Mutex::new(Vec::new()),
         events: AtomicU64::new(0),
         stop: AtomicU8::new(0),
         state,
@@ -243,18 +247,17 @@ fn start(params: &Value, args: &Value, sid: &str, link: &HostLink) -> Result<Str
             read_lines(out, &tx);
         }
     });
-    let errors = Arc::new(Mutex::new(Vec::new()));
     let stderr = child.stderr.take();
-    let sink = errors.clone();
+    let err_reader = monitor.clone();
     std::thread::spawn(move || {
         if let Some(err) = stderr {
-            keep_tail(err, &sink);
+            keep_tail(err, &err_reader.errors);
         }
     });
     let out = link.out.clone();
     let shown = monitor.id.clone();
     std::thread::spawn(move || {
-        watch(&monitor, child, &rx, &errors, &inbox, timeout, &out);
+        watch(&monitor, child, &rx, &inbox, timeout, &out);
         let _ = std::fs::remove_file(&monitor.state);
         RUNNING
             .lock()
@@ -296,13 +299,32 @@ fn list(sid: &str) -> String {
         .iter()
         .filter(|m| m.session == sid)
         .map(|m| {
+            let output = m.output_at.load(Ordering::Relaxed);
+            let seen = match output {
+                0 => "no output yet".to_string(),
+                _ => format!(
+                    "output {} ago",
+                    elapsed(Duration::from_secs(unix_now().saturating_sub(output)))
+                ),
+            };
+            let err = {
+                let tail = m.errors.lock().unwrap_or_else(|e| e.into_inner());
+                String::from_utf8_lossy(&tail)
+                    .lines()
+                    .rev()
+                    .find(|l| !l.trim().is_empty())
+                    .map(|l| format!("\n    stderr: {}", clip(l.trim(), 160)))
+                    .unwrap_or_default()
+            };
             format!(
-                "{}  {} · {} · {} sent\n    {}",
+                "{}  {} · {} · {} sent · {}\n    {}{}",
                 m.id,
                 m.description,
                 elapsed(m.started.elapsed()),
                 m.events.load(Ordering::Relaxed),
-                clip(&one_line(&m.command), 160)
+                seen,
+                clip(&m.command, 160),
+                err
             )
         })
         .collect();
@@ -339,7 +361,6 @@ fn watch(
     monitor: &Monitor,
     mut child: std::process::Child,
     rx: &mpsc::Receiver<String>,
-    errors: &Mutex<Vec<u8>>,
     inbox: &Path,
     timeout: Option<Duration>,
     out: &Mutex<std::io::Stdout>,
@@ -356,6 +377,7 @@ fn watch(
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(line) => {
                 let now = Instant::now();
+                monitor.output_at.store(unix_now(), Ordering::Relaxed);
                 first.get_or_insert(now);
                 latest = Some(now);
                 batch.push(line);
@@ -418,12 +440,13 @@ fn watch(
         let _ = child.wait();
     }
     while let Ok(line) = rx.try_recv() {
+        monitor.output_at.store(unix_now(), Ordering::Relaxed);
         batch.push(line);
     }
     let failed = exited.is_some_and(|(_, status)| !status.success());
     let mut text = batch.take();
     if failed {
-        let raw = errors.lock().unwrap_or_else(|e| e.into_inner());
+        let raw = monitor.errors.lock().unwrap_or_else(|e| e.into_inner());
         let tail = String::from_utf8_lossy(&raw);
         if !tail.trim().is_empty() {
             text.push_str(&format!("\nstderr:\n{}", tail.trim()));
