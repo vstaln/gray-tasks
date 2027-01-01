@@ -1,9 +1,9 @@
 [package]
 name = "gray-tasks"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 license = "MIT"
-description = "Task tracking and multi-step drivers for the gray agent harness: todo, kanban, goal, loop, gsd, workflows, plan and plannotator in switchable parts."
+description = "Task tracking and multi-step drivers for the gray agent harness: todo, goal, loop, monitor, gsd, workflows, plan and plannotator in switchable parts."
 
 [[bin]]
 name = "tasks"

@@ -19,9 +19,6 @@ mod goal;
 #[path = "mods/gsd.rs"]
 mod gsd;
 #[allow(dead_code)]
-#[path = "mods/kanban.rs"]
-mod kanban;
-#[allow(dead_code)]
 #[path = "mods/loop.rs"]
 mod r#loop;
 #[path = "mods/monitor.rs"]
@@ -44,11 +41,6 @@ const PARTS: &[parts::Part] = &[
         name: "todo",
         default: true,
         description: "per-project todo list: the todo tool and /todos",
-    },
-    parts::Part {
-        name: "kanban",
-        default: true,
-        description: "per-project kanban board: /kanban",
     },
     parts::Part {
         name: "goal",
@@ -90,7 +82,7 @@ const PARTS: &[parts::Part] = &[
 /// Same type as each module's `Ask` alias: the host/ask round-trip.
 type Ask<'a> = dyn FnMut(&Value) -> Option<Value> + 'a;
 type Pending = Arc<Mutex<HashMap<String, mpsc::Sender<Value>>>>;
-/// Internal cap on host/ask waits — under the host's outer TTL (as in todo/kanban).
+/// Internal cap on host/ask waits — under the host's outer TTL (as in todo).
 const ASK_TTL: Duration = Duration::from_secs(290);
 
 const META: &str = "/tasks";
@@ -156,9 +148,8 @@ fn manifest(parts: &parts::Parts) -> Value {
     let mut capabilities: Vec<Value> = Vec::new();
     let mut descriptions = serde_json::Map::new();
     let mut turn_local = serde_json::Map::new();
-    let enabled: [(&str, Value); 9] = [
+    let enabled: [(&str, Value); 8] = [
         ("todo", todo::manifest_todo()),
-        ("kanban", kanban::manifest_kanban()),
         ("goal", goal::manifest_goal()),
         ("loop", r#loop::manifest_loop()),
         ("monitor", monitor::manifest_monitor()),
@@ -185,7 +176,7 @@ fn manifest(parts: &parts::Parts) -> Value {
         "name": "tasks",
         "version": env!("CARGO_PKG_VERSION"),
         "protocol": "2.0",
-        "description": "todos, kanban, goals, loops and multi-step drivers",
+        "description": "todos, goals, loops and multi-step drivers",
         "sidecar_args": ["sidecar"],
         "tools": tools,
         "commands": commands,
@@ -204,7 +195,6 @@ fn manifest(parts: &parts::Parts) -> Value {
 #[derive(Clone, Copy)]
 enum Owner {
     Todo,
-    Kanban,
     Goal,
     Loop,
     Monitor,
@@ -218,7 +208,6 @@ impl Owner {
     fn part(self) -> &'static str {
         match self {
             Owner::Todo => "todo",
-            Owner::Kanban => "kanban",
             Owner::Goal => "goal",
             Owner::Loop => "loop",
             Owner::Monitor => "monitor",
@@ -233,7 +222,6 @@ impl Owner {
 fn tool_owner(name: &str) -> Option<Owner> {
     match name {
         "todo" => Some(Owner::Todo),
-        "kanban" => Some(Owner::Kanban),
         goal::TOOL_NAME => Some(Owner::Goal),
         "loop_done" | "loop_wakeup" | "loop_task" | "loop_learn" => Some(Owner::Loop),
         "monitor" => Some(Owner::Monitor),
@@ -245,7 +233,6 @@ fn tool_owner(name: &str) -> Option<Owner> {
 fn command_owner(name: &str) -> Option<Owner> {
     match name {
         "/todos" => Some(Owner::Todo),
-        "/kanban" => Some(Owner::Kanban),
         "/goal" => Some(Owner::Goal),
         "/loop" => Some(Owner::Loop),
         "/monitor" => Some(Owner::Monitor),
@@ -283,7 +270,6 @@ fn joined(texts: Vec<String>) -> Value {
 fn dispatch(owner: Owner, req: &Value, ask: &mut Ask, link: &r#loop::HostLink) -> Option<Value> {
     match owner {
         Owner::Todo => todo::handle_todo(req, ask).0,
-        Owner::Kanban => kanban::handle_kanban(req, ask).0,
         Owner::Goal => goal::wire::handle_goal(req).0,
         Owner::Loop => r#loop::handle_loop(req, Some(link)).0,
         Owner::Monitor => monitor::handle_monitor(req, link),
@@ -295,12 +281,8 @@ fn dispatch(owner: Owner, req: &Value, ask: &mut Ask, link: &r#loop::HostLink) -
 }
 
 fn tasks_command(parts: &parts::Parts) -> String {
-    let rows: [(&str, &str); 9] = [
+    let rows: [(&str, &str); 8] = [
         ("todo", "/todos    per-project todo list (tool: todo)"),
-        (
-            "kanban",
-            "/kanban   per-project kanban board (tool: kanban)",
-        ),
         (
             "goal",
             "/goal     persistent goals + independent auditor (tool: goal)",
@@ -325,7 +307,7 @@ fn tasks_command(parts: &parts::Parts) -> String {
         ),
     ];
     let mut out = format!(
-        "gray-tasks {} — one sidecar, nine parts:",
+        "gray-tasks {} — one sidecar, eight parts:",
         env!("CARGO_PKG_VERSION")
     );
     for (name, row) in rows {
@@ -599,7 +581,7 @@ fn part_cli(part: &str, args: &[String], parts: &parts::Parts) -> std::io::Resul
 
 fn usage(parts: &parts::Parts) -> String {
     let mut out = format!(
-        "gray-tasks {} — one sidecar for todo, kanban, goal, loop, gsd, workflows, plan and plannotator.\n\
+        "gray-tasks {} — one sidecar for todo, goal, loop, monitor, gsd, workflows, plan and plannotator.\n\
          Install with `gray plugin install tasks`; parts toggle in ~/.gray/plugins/parts.json.\n\n\
          Parts:",
         env!("CARGO_PKG_VERSION")
@@ -687,5 +669,13 @@ mod tests {
             "expected merged manifest with only loop enabled to claim turn_end, got {hooks:?}"
         );
         assert!(hooks.contains(&"agent/before_start"));
+    }
+
+    #[test]
+    fn kanban_is_gone_and_a_saved_switch_for_it_does_no_harm() {
+        let parts = parts::Parts::from_enabled(&["todo", "kanban"], PARTS);
+        let m = manifest(&parts);
+        assert_eq!(m["commands"], json!([META, "/todos"]));
+        assert!(!m.to_string().contains("kanban"));
     }
 }
