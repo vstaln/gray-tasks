@@ -1,13 +1,12 @@
 # gray-tasks
 
 One sidecar for every task-tracking and multi-step driver in the gray agent
-harness. It replaces eight standalone plugins, each kept as a **part** that can
+harness. It replaces seven standalone plugins, each kept as a **part** that can
 be switched on or off on its own.
 
 | Part | Was | Tools | Commands | State |
 |---|---|---|---|---|
 | `todo` | `gray-todo` | `todo` | `/todos` | `~/.gray/todos/` |
-| `kanban` | `gray-kanban` | — | `/kanban` | `~/.gray/kanban/` |
 | `goal` | `gray-goal` | `goal` | `/goal` | `~/.gray/goals/` |
 | `loop` | `gray-loop` | `loop_done`, `loop_wakeup`, `loop_task`, `loop_learn` | `/loop` | `~/.gray/loop/` |
 | `monitor` | | `monitor` | `/monitor` | none; monitors end with the session |
@@ -45,6 +44,13 @@ command naming one of its tools answers the normal unknown-tool or
 unknown-command error. Enabled parts keep the names, state directories and
 behaviour they had as standalone plugins.
 
+## Kanban boards
+
+The `/kanban` board is gone since 0.4.0. `/todos` keeps the same kind of list,
+with the same agent able to change it. Nothing is deleted: old boards stay as
+JSON files, one per board, in `~/.gray/kanban/`. To move one over, ask the
+agent: "read my board in ~/.gray/kanban and add the open cards to my todos".
+
 ## CLI
 
 `gray-tasks <part> <args…>` runs that part's former CLI. Bare `gray tasks` on a
@@ -58,7 +64,7 @@ gray tasks plannotator status
 gray tasks manifest          # the merged manifest, enabled parts only
 ```
 
-`todo`, `kanban` and `gsd` have no CLI of their own; they answer the sidecar
+`todo` and `gsd` have no CLI of their own; they answer the sidecar
 wire only, so their tools and slash commands are the whole surface. The `loop`
 part also keeps gray's status widget (`gray tasks widget`).
 
@@ -91,5 +97,5 @@ cargo build --release
 gray plugin check .          # conformance probe: the plugin-dev plugin
 ```
 
-The tests are the ported ones from each part; `todo`, `kanban` and `loop` touch
+The tests are the ported ones from each part; `todo` and `loop` touch
 `GRAY_HOME`, so `RUST_TEST_THREADS=1` in `.cargo/config.toml` keeps them serial.
